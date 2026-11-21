@@ -31,6 +31,7 @@
 #include "../../runtime/llm.h"
 #include "generated/vocab.h"
 #include "bpe_encode.h"
+#include "router.h"
 
 // On-device 1.54" ST7789 (expansion board's 8-pin TFT socket). display.h now
 // carries a 16x16 CJK font (generated/cjk_font.h), so the story renders on the
@@ -788,6 +789,113 @@ static void api_send_error(int code, const char *msg) {
   web.send(code, "application/json; charset=utf-8", g_resp);
 }
 
+// ---- narrow-assistant replies ----------------------------------------------
+// Everything the router can decide is answered with fixed text here. No model
+// tokens are spent, so these return in microseconds instead of 35 seconds.
+static const char *route_intent_name(RouteIntent i) {
+  switch (i) {
+    case ROUTE_STORY: return "听故事";
+    case ROUTE_TIME: return "问时间";
+    case ROUTE_CALC: return "算数";
+    case ROUTE_LIGHT_ON: return "开灯";
+    case ROUTE_LIGHT_OFF: return "关灯";
+    case ROUTE_HELP: return "了解功能";
+    default: return "做点别的";
+  }
+}
+
+static const char *route_op_word(char op) {
+  switch (op) {
+    case '+': return "加";
+    case '-': return "减";
+    case '*': return "乘";
+    case '/': return "除以";
+    default: return "?";
+  }
+}
+
+static void route_reply(const RouteHit &hit, char *out, int cap) {
+  switch (hit.intent) {
+    case ROUTE_TIME: {
+      const unsigned long sec = millis() / 1000;
+      snprintf(out, cap, "板子已经开机 %lu 分 %lu 秒。", sec / 60, sec % 60);
+      break;
+    }
+    case ROUTE_CALC: {
+      long r = 0;
+      bool ok = true;
+      switch (hit.op) {
+        case '+': r = hit.a + hit.b; break;
+        case '-': r = hit.a - hit.b; break;
+        case '*': r = hit.a * hit.b; break;
+        case '/':
+          if (hit.b == 0) ok = false; else r = hit.a / hit.b;
+          break;
+        default: ok = false;
+      }
+      if (!ok) snprintf(out, cap, "这个不能算，除数是 0。");
+      else snprintf(out, cap, "%ld %s %ld 等于 %ld。", hit.a, route_op_word(hit.op), hit.b, r);
+      break;
+    }
+    case ROUTE_LIGHT_ON:
+#ifdef RGB_BUILTIN
+      rgbLedWrite(RGB_BUILTIN, 255, 210, 140);
+#endif
+      snprintf(out, cap, "灯打开了。");
+      break;
+    case ROUTE_LIGHT_OFF:
+#ifdef RGB_BUILTIN
+      rgbLedWrite(RGB_BUILTIN, 0, 0, 0);
+#endif
+      snprintf(out, cap, "灯关掉了。");
+      break;
+    case ROUTE_HELP:
+      snprintf(out, cap, "我会讲故事、报时、开关灯、算加减法。说“讲个关于小猫的故事”试试。");
+      break;
+    default:
+      out[0] = 0;
+      break;
+  }
+}
+
+// Text reply in the OpenAI shape, streamed or not. Same envelope as a story,
+// just no generation and no usage numbers worth reporting.
+static void api_send_text(const char *text, bool stream) {
+  const unsigned long now = millis() / 1000;
+  const int len = (int)strlen(text);
+  web.sendHeader("Access-Control-Allow-Origin", "*");
+  if (stream) {
+    web.chunkResponseBegin("text/event-stream; charset=utf-8");
+    int o = snprintf(g_resp, RESP_CAP,
+                     "data: {\"id\":\"chatcmpl-%lu\",\"object\":\"chat.completion.chunk\","
+                     "\"created\":%lu,\"model\":\"" API_MODEL "\",\"choices\":[{\"index\":0,"
+                     "\"delta\":{\"role\":\"assistant\",\"content\":\"",
+                     now, now);
+    json_escape(text, len, g_resp + o, RESP_CAP - o - 128);
+    strcat(g_resp, "\"},\"finish_reason\":null}]}\n\n");
+    web.sendContent(g_resp);
+    snprintf(g_resp, RESP_CAP,
+             "data: {\"id\":\"chatcmpl-%lu\",\"object\":\"chat.completion.chunk\","
+             "\"created\":%lu,\"model\":\"" API_MODEL "\",\"choices\":[{\"index\":0,"
+             "\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n", now, now);
+    web.sendContent(g_resp);
+    web.sendContent("data: [DONE]\n\n");
+    web.chunkResponseEnd();
+    return;
+  }
+  int o = snprintf(g_resp, RESP_CAP,
+                   "{\"id\":\"chatcmpl-%lu\",\"object\":\"chat.completion\","
+                   "\"created\":%lu,\"model\":\"" API_MODEL "\",\"choices\":[{\"index\":0,"
+                   "\"message\":{\"role\":\"assistant\",\"content\":\"",
+                   now, now);
+  json_escape(text, len, g_resp + o, RESP_CAP - o - 256);
+  size_t used = strlen(g_resp);
+  snprintf(g_resp + used, RESP_CAP - used,
+           "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,"
+           "\"completion_tokens\":0,\"total_tokens\":0}}");
+  web.send(200, "application/json; charset=utf-8", g_resp);
+}
+
 static void handle_models() {
   web.sendHeader("Access-Control-Allow-Origin", "*");
   web.send(200, "application/json; charset=utf-8",
@@ -823,6 +931,38 @@ static void handle_completions() {
     return;
   }
 
+  // ---- route ---------------------------------------------------------------
+  // Deterministic asks are answered here, in microseconds. Only a story
+  // request or an unknown opening reaches the model; that is why "几点了" no
+  // longer costs 35 seconds. A low-confidence match asks instead of guessing.
+  const bool stream = json_find_true(body, "stream");
+  RouteHit hit = route_text(prompt);
+
+  if (hit.alt_score > 0 && hit.score - hit.alt_score <= 12) {
+    char reply[192];
+    snprintf(reply, sizeof(reply), "你是想%s，还是想%s？",
+             route_intent_name(hit.intent), route_intent_name(hit.alt));
+    api_send_text(reply, stream);
+    return;
+  }
+  if (hit.intent == ROUTE_STORY) {
+    if (hit.topic[0]) {
+      snprintf(prompt, sizeof(prompt), "%s。", hit.topic);
+    } else {
+      // "再来一篇": no topic, so use the same random opener as the web button.
+      const uint32_t n_open = sizeof(OPENERS) / sizeof(OPENERS[0]);
+      snprintf(prompt, sizeof(prompt), "%s", OPENERS[esp_random() % n_open]);
+    }
+  } else if (hit.intent != ROUTE_NONE) {
+    char reply[192];
+    route_reply(hit, reply, sizeof(reply));
+    api_send_text(reply, stream);
+    return;
+  } else if (route_is_question(prompt)) {
+    api_send_text("我只会讲故事、报时、开关灯和算加减法。你可以说“讲个关于小猫的故事”。", stream);
+    return;
+  }
+
   // A message longer than the 32-id prompt buffer is still a usable opening:
   // keep its first tokens instead of refusing the request.
   uint16_t wide[256];
@@ -851,7 +991,7 @@ static void handle_completions() {
   unsigned long now = millis() / 1000;
 
   web.sendHeader("Access-Control-Allow-Origin", "*");
-  if (json_find_true(body, "stream")) {
+  if (stream) {
     // No token-by-token SSE: the story is ready before the first byte goes out,
     // but the chunked shape keeps streaming clients working.
     web.chunkResponseBegin("text/event-stream; charset=utf-8");
