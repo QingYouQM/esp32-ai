@@ -38,6 +38,13 @@ class Batcher:
         # yields plausible token ids rather than an error, so check before
         # opening.
         self.data = np.memmap(dataset / f"{split}.bin", dtype=np.uint16, mode="r")
+        # Optional per-token loss mask (1 = contribute to the loss). Written by
+        # research/zh/make_instruct.py so instruction tokens can be trained out.
+        mask_path = dataset / f"{split}.mask.bin"
+        self.mask = np.memmap(mask_path, dtype=np.uint8, mode="r") if mask_path.exists() else None
+        starts_path = dataset / f"{split}.starts.bin"
+        self.starts = (np.fromfile(starts_path, dtype=np.int32)
+                       if starts_path.exists() and split == "train" else None)
         self.bs, self.sl, self.device = batch_size, seq_len, device
         # Batch order is part of the run. Without the seed here, torch.manual_seed
         # fixes initialisation only and two runs at the same --seed still see
@@ -46,17 +53,41 @@ class Batcher:
         self.rng = np.random.default_rng(1234 if split == "val" else seed)
 
     def __call__(self):
-        ix = self.rng.integers(0, len(self.data) - self.sl - 1, self.bs)
+        # Half the batches start at a sample boundary. A uniform window almost
+        # never begins at an instruction, so without this the "ask -> first
+        # story token" transition is too rare and the model learns to answer an
+        # ask with EOT.
+        if self.starts is not None and self.rng.random() < 0.5:
+            ix = self.starts[self.rng.integers(0, len(self.starts), self.bs)].astype(np.int64)
+            ix = np.minimum(ix, len(self.data) - self.sl - 2)
+        else:
+            ix = self.rng.integers(0, len(self.data) - self.sl - 1, self.bs)
         x = np.stack([self.data[i : i + self.sl] for i in ix]).astype(np.int64)
         y = np.stack([self.data[i + 1 : i + 1 + self.sl] for i in ix]).astype(np.int64)
-        return torch.from_numpy(x).to(self.device), torch.from_numpy(y).to(self.device)
+        xb = torch.from_numpy(x).to(self.device)
+        yb = torch.from_numpy(y).to(self.device)
+        if self.mask is None:
+            return xb, yb
+        m = np.stack([self.mask[i + 1 : i + 1 + self.sl] for i in ix])
+        return xb, yb, torch.from_numpy(m.astype(bool)).to(self.device)
+
+    @staticmethod
+    def mask_loss(targets, mask):
+        # model.forward() uses ignore_index=-1
+        return targets.masked_fill(~mask, -1)
 
 
 @torch.no_grad()
 def evaluate(model, batcher, iters):
     model.eval()
     batcher.rng = np.random.default_rng(1234)  # same val batches for every arm
-    losses = [model(*batcher())[1].item() for _ in range(iters)]
+    losses = []
+    for _ in range(iters):
+        batch = batcher()
+        x, y = batch[0], batch[1]
+        if len(batch) == 3:
+            y = batcher.mask_loss(y, batch[2])
+        losses.append(model(x, y)[1].item())
     model.train()
     return sum(losses) / len(losses)
 
@@ -98,6 +129,8 @@ def main():
     ap.add_argument("--corpus", default="tinystories")
     ap.add_argument("--amp", action="store_true",
                     help="bf16 autocast; off by default so published runs replay")
+    ap.add_argument("--init-from", default=None,
+                    help="checkpoint under runs/ to continue training from")
     ap.add_argument("--save-every", type=int, default=0,
                     help="also write <name>-mid.pt every N steps")
     args = ap.parse_args()
@@ -128,7 +161,15 @@ def main():
 
     base = Config(seq_len=args.seq_len, ple_dim=args.ple_dim, vocab_size=args.vocab,
                   d_model=args.d_model, n_layers=args.n_layers, n_heads=args.n_heads)
-    model = make_model(args.arm, args.target_core, base, fixed_ffn=args.fixed_ffn).to(device)
+    model = make_model(args.arm, args.target_core, base, fixed_ffn=args.fixed_ffn)
+    if args.init_from:
+        # Continue from a published run: same architecture, new data. A shape
+        # mismatch here is the guard that stops a probe from silently training
+        # a differently sized model than the weights it pretends to extend.
+        prev = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        model.load_state_dict(prev["state"])
+        print(f"init from {args.init_from} (val {prev.get('final_val')})", flush=True)
+    model = model.to(device)
     budget = model.param_budget()
     cfg = model.cfg
 
@@ -158,7 +199,10 @@ def main():
         lr = lr_at(step, args.steps, args.lr, args.warmup)
         for g in opt.param_groups:
             g["lr"] = lr
-        x, y = train_b()
+        batch = train_b()
+        x, y = batch[0], batch[1]
+        if len(batch) == 3:
+            y = train_b.mask_loss(y, batch[2])
         with amp_ctx:
             _, loss = model(x, y)
         opt.zero_grad(set_to_none=True)
