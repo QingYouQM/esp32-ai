@@ -47,6 +47,11 @@ static const struct { const char *kw; RouteIntent intent; } ROUTE_TABLE[] = {
     {"讲个关于", ROUTE_STORY},
     {"讲一个故事", ROUTE_STORY},
     {"讲个故事", ROUTE_STORY},
+    {"写一个故事", ROUTE_STORY},
+    {"写个故事", ROUTE_STORY},
+    {"写故事", ROUTE_STORY},
+    {"说个故事", ROUTE_STORY},
+    {"来一个故事", ROUTE_STORY},
     {"再来一篇", ROUTE_STORY},
     {"再来一个", ROUTE_STORY},
     {"我想听", ROUTE_STORY},
@@ -272,8 +277,11 @@ static bool route_is_question(const char *text) {
   size_t n = strlen(text);
   if (n >= 3 && (!strncmp(text + n - 3, "吗", 3) || !strncmp(text + n - 3, "呢", 3)))
     return true;
-  static const char *Q[] = {"怎么", "为什么", "是不是", "能不能", "可以吗", "什么", "哪"};
-  for (int i = 0; i < 7; i++)
+  // Request-shaped words, not just question marks: "帮我写代码" is not a story
+  // opening, and pretending it is would make the board start narrating.
+  static const char *Q[] = {"怎么", "为什么", "是不是", "能不能", "可以吗", "什么", "哪",
+                            "帮我", "请帮", "写代码", "翻译", "解释", "介绍", "查一下"};
+  for (int i = 0; i < (int)(sizeof(Q) / sizeof(Q[0])); i++)
     if (strstr(text, Q[i])) return true;
   return false;
 }
