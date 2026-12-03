@@ -33,11 +33,13 @@ package-dir = { "" = "src" }
 py-modules = ["model", "quantize"]
 
 # The default Windows wheel is CPU-only, which trains this model about two
-# orders of magnitude too slowly. Pin torch to the CUDA 13.0 index instead.
+# orders of magnitude too slowly. Pin torch to the CUDA 12.6 index instead.
+# cu126 (not cu130): the CUDA 12.x family runs on any R525+ driver, so the
+# machine's 531.97 driver works unchanged; CUDA 13.0 builds would need R580+.
 [[tool.uv.index]]
-name = "pytorch-cu130"
-url = "https://download.pytorch.org/whl/cu130"
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
 explicit = true
 
 [tool.uv.sources]
-torch = [{ index = "pytorch-cu130" }]
+torch = [{ index = "pytorch-cu126" }]
