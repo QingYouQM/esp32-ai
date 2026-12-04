@@ -148,7 +148,7 @@ story3（ple-zh-story3-s0）已走完整条片上部署管线，等板子即刷�
 - 工具链：uv 坏（基础解释器被升级+Dev Drive 信任问题），改用
   .venv python 直调 + PYTHONPATH=src;site-packages；host gate 用
   d:/CodingTrash/tools/w64devkit 的 gcc 16.2
-- 部署步骤见 `artifacts/zh/DEPLOY.md`；PC 验收（temperature 0 贪婪，与板端一致）
+- 部署步骤见 `docs/zh-deploy.md`；PC 验收（temperature 0 贪婪，与板端一致）
   故事成篇 ~200 字，天花板仍是语料（他/她混用、指代漂移）
 
 ## story4 重训（2026-11-08 晚）
