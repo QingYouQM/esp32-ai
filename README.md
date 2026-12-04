@@ -1,165 +1,151 @@
-# Running a 28.9M parameter LLM on a microcontroller
+# 在 ESP32-S3 上运行 22.9M 参数的中文对话模型
 
-<p align="center">
-  <a href="https://x.com/slvDev">𝕏 slvDev</a> &nbsp;·&nbsp;
-  <a href="https://www.linkedin.com/in/slvdev/">LinkedIn</a>
-</p>
+![PLE TinyLM 在 ESP32-S3 上逐字生成（原项目演示）](media/esp32-ple-demo.gif)
 
-![28.9M-parameter LLM running on an ESP32-S3](media/esp32-ple-demo.gif)
+这是 [slvDev/esp32-ai](https://github.com/slvDev/esp32-ai) 的中文改造版：一块
+**小智 AI ESP32-S3-N16R8** 开发板（8MB PSRAM / 16MB flash）上，离线运行一个
+**22.9M 参数的中文单轮对话模型**。所有推理都在芯片上完成，不连任何云端；模型以
+「小故事机」的人设回答问题、陪聊、按主题讲故事，并在板载 1.54" 屏上逐字刷出。
 
-This is a 28.9 million parameter language model that generates text on an ESP32-S3
-microcontroller. It runs on the chip itself, with nothing sent to a server, and it
-displays generated text at 9.88 tokens per second on a small screen wired to the
-chip. It fits because most of the model lives in flash instead of RAM, using
-Per-Layer Embeddings, an idea from Google's Gemma 3n.
+它塞得下的原因与原项目相同：大部分参数住在 flash 里，用 Google Gemma 3n 的
+**Per-Layer Embeddings（PLE）**思想，每 token 只稀疏读几行。原项目的英文
+TinyStories 续写模型与果蝇连接组移植在本仓库中完整保留（见
+[原项目能力](#原项目能力保留)）。
 
-The same chip also runs a port of part of the fruit fly connectome: 48,311 neurons
-and 9.46 million connections from a real fly brain, escaping a spider on screen.
-See [Porting part of the fruit fly connectome to ESP32](#porting-part-of-the-fruit-fly-connectome-to-esp32).
+## 数字
 
-## The numbers
+|  |  |
+| --- | --- |
+| 参数 | 22.9M 存参（其中 16.8M 是 flash 稀疏读查找表） |
+| 芯片 | ESP32-S3-N16R8，512KB SRAM / 8MB PSRAM / 16MB flash + XZ-AI 扩展板（1.54" ST7789 屏） |
+| 速度 | 2.9 tok/s（339 ms/token；输出头从 flash int4 直读占 72%） |
+| 模型大小 | 11.87MB（int4 组 128 量化） |
+| 交互 | 单轮问答：板子自建 WiFi 网页聊天框、OpenAI 兼容 API、串口；全部走「问：…\n答：」聊天模板 |
+| 云依赖 | 无。WiFi 只用来访问板子自己，不把任何字发出去 |
 
-|              |                                                    |
-| ------------ | -------------------------------------------------- |
-| Parameters   | 28.9M stored (25M of them in a flash lookup table) |
-| Chip         | ESP32-S3, 512KB SRAM, 8MB PSRAM and 16MB flash     |
-| Speed        | 9.88 tok/s end to end, 94.9 ms/token of compute    |
-| Connectivity | none, everything runs on the device                |
-| Model size   | 14.9MB at 4-bit                                    |
+## 它能做什么，不能做什么
 
-## Why it is hard, and how it fits anyway
+**会**：以稳定的人设回答身份与日常问题（「你是谁」「你会做什么」）；接住情绪类
+消息并安慰；按要求讲一个 150~200 字、有完整故事弧的故事；训练语料里保留下来的
+故事续写能力。
 
-A microcontroller has very little fast memory. The ESP32-S3 gives you 512KB of
-SRAM, and only the values touched many times per token can live there:
-activations and norm weights. The dense core and output head, scanned once per
-position, sit in PSRAM. What is left is the embedding tables, and their size is
-what normally decides how big a model can be.
+**不会**：多轮记忆（单轮设计，每条消息独立）；语料域外的事实性问答——模型会
+顺着聊而不是承认不知道（3M dense core 的天花板，列入 v3 待办）；写代码、精确
+计算（板子上由规则路由兜底的算数/报时除外）。
 
-In this model, most parameters sit in an embedding table, which the model reads
-from rather than computes on. So that 25-million-parameter table stays in slow
-flash, and only the few rows each token needs are pulled from it, about 450
-bytes. Most of the model is therefore never loaded to run it: it sits in flash
-and is sampled a little at a time.
+这个限制来自模型里做推理的那 3M 参数，内存技巧不改变它。有意思的是架构——怎么
+把一个「手机级」的大模型塞进单片机——而不是 22.9M 参数能说出多聪明的话。
 
-That idea is Google's Per-Layer Embeddings, from
-[Gemma 3n](https://ai.google.dev/gemma/docs/gemma-3n). Here it runs
-on the memory layout of a microcontroller instead of a phone or a GPU.
+## 为什么塞得下
 
-Each tier holds whatever is read at its own frequency:
+单片机的快速内存极少。ESP32-S3 只有 512KB SRAM，只有每 token 被反复读写的数据
+才配住在里面。本模型按「读取频率」分层：
 
 ```
-  SRAM  (fast, tiny)   activations and norm weights, touched many times a token
-  PSRAM (medium)       the core and output head, read once per position
-  FLASH (huge, slow)   the 25M-param table, about 6 rows read per token (~450 B)
+  SRAM  (快，极小)    激活值与 norm 权重——每 token 触碰多次
+  PSRAM (中，8MB)     int8 驻留的 dense core + KV cache——每位置读一次
+  FLASH (大，慢)      16.8M 参数 PLE 查找表——每 token 稀疏读约 6 行（~450B）
 ```
 
-## What it does, and what it does not
+输出头（tied，16384×192）不驻留，直接从 flash int4 行读——这是速度瓶颈，但省
+下的 3.15MB PSRAM 是中文模型能跑起来的前提。逐层拆解与实测账本见
+[`docs/zh-deploy.md`](docs/zh-deploy.md)，方法与消融实验见
+[`RESULTS.md`](RESULTS.md)。
 
-The model was trained on TinyStories, so it writes short, simple stories and mostly
-keeps them coherent. It will not answer questions, follow instructions, write code,
-or know facts. That limit comes from the small part of the model that does the
-reasoning, and the memory trick does not change it. What is interesting here is the
-architecture, fitting a large model onto a tiny chip, rather than what a 28.9 million
-parameter model can say.
+## 在电脑上先试（不需要板子）
 
-# Porting part of the fruit fly connectome to ESP32
+训练好的 checkpoint 用 GPU 直接跑，约 29 tok/s：
 
-This is a port of part of a real brain to the same board. It holds 48,311 neurons and
-9,462,135 connections from the male fruit fly connectome, MaleCNS v1.0, with the
-synaptic contact count of every connection kept exactly. The graph is 13.5MiB
-compressed in flash, and every simulation step goes through all of its
-connections, on both cores with the chip's SIMD instructions.
-
-It is only part of the brain because the whole nervous system does not fit: the
-smallest lossless encoding we found is 24.49MiB, against about 14MiB of flash left
-for it. [Why only part of it](docs/fly-connectome/README.md#why-only-part-of-the-nervous-system).
-
-## The numbers
-
-|             |                                                            |
-| ----------- | ---------------------------------------------------------- |
-| Neurons     | 48,311: central brain, visual projection and descending   |
-| Connections | 9,462,135, carrying 49,481,754 synaptic contacts          |
-| Graph size  | 13.5MiB compressed in flash, blocks cached in PSRAM       |
-| Decisions   | a new decision about every 1.7 s                          |
-| Trained     | nothing: the demo reads the fly's own escape neurons      |
-
-## Escaping a spider, with nothing trained
-
-To show that it computes something, it escapes a spider on the OLED. The
-spider's growing size drives the fly's own looming detectors, LC4 and LPLC2, on
-the side it comes from. When the escape neurons on that side get active enough,
-including DNp01, the giant fiber that makes a real fly jump, the fly leaps away
-from that side.
-
-No model was trained for this. The port ships a small text file naming those
-input and output neurons and one threshold; the behavior comes from the fly's
-own wiring. I checked it first: stimulating the looming detectors activates
-those escape neurons 30 to 100 times more than random visual neurons do, and
-ranking all 1,316 descending neurons by specificity puts the known escape
-neurons on top.
-
-It is a selected part of the nervous system, not the whole fly: what is ported,
-what is left out and how it runs is in
-[`docs/fly-connectome/`](docs/fly-connectome/README.md).
-
-# Run it yourself
-
-## Models
-
-- [Barista](https://huggingface.co/slvDev/esp32-ai-barista) - espresso question answering
-- [TinyStories](https://huggingface.co/slvDev/esp32-ai-tinystories) - story generation
-- [Fly](https://huggingface.co/slvDev/esp32-ai-fly) - fruit fly connectome escaping a spider
-
-## Commands
-
-Download and deployment are separate operations: one reaches the network, the
-other touches the board.
-
-```bash
-scripts/fetch_model.sh barista   # download, verify, install into artifacts/
-scripts/deploy.sh barista        # generate headers, run gates, compile, flash
+```powershell
+$env:PYTHONIOENCODING='utf-8'; $env:PYTHONPATH='src'; $env:CUDA_MODULE_LOADING='LAZY'
+.venv\Scripts\python.exe scripts\serve_openai.py --port 8000
 ```
 
-`tinystories` and `fly` take the same two commands. Each requires the model to
-be named, because the board holds one at a time and deploying replaces it.
+- **网页**：浏览器开 `http://127.0.0.1:8000/`，输入框里问什么都会以聊天模式回答
+  （要故事就说「讲一个关于小猫的故事」）
+- **API**：OpenAI 兼容，只有 `POST /v1/chat/completions` 一个生成端点，SDK 直连：
 
-`fetch_model.sh` checks the inference assets against a SHA-256 and byte size
-pinned in the script, and cross-checks the release's own `metadata.json` against
-those same pins. It installs nothing unless every check passes, so a failed
-download leaves what you already have untouched. `deploy.sh` downloads no model:
-it works from whatever is already in `artifacts/<model>/`. It does run two of its
-header tools through `uv`, which fetches one pinned wheel the first time on a
-machine that has never cached it.
+  ```python
+  from openai import OpenAI
+  c = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="x")
+  r = c.chat.completions.create(model="esp32-zh-chat1",
+      messages=[{"role": "user", "content": "你好呀，你是谁？"}])
+  print(r.choices[0].message.content)
+  ```
 
-The firmware details and the boot output to expect live in
-[`firmware/esp32_barista/README.md`](firmware/esp32_barista/README.md),
-[`firmware/esp32_tinystories/README.md`](firmware/esp32_tinystories/README.md) and
-[`firmware/esp32_fly/README.md`](firmware/esp32_fly/README.md). The reusable
-architecture is in `src/`; the training, ablation and quantization code that
-reproduces the published numbers is in `research/tinystories/`, and the tools
-that find a circuit in the fly graph and export it are in `research/fly/`. The
-language model's full method, its ablations and its on-chip measurements are
-written up in [`RESULTS.md`](RESULTS.md); the fly's measurements are in
-[`firmware/esp32_fly/README.md`](firmware/esp32_fly/README.md#measured).
+`CUDA_MODULE_LOADING=LAZY` 是 531.97 驱动 + torch cu126 的必需变通。
 
-## Credit
+## 刷到板子
 
-TinyStories is the dataset this trains on: short synthetic stories simple enough
-that a small model can still learn to write coherently (Ronen Eldan and Yuanzhi Li,
-Microsoft Research, [arXiv:2305.07759](https://arxiv.org/abs/2305.07759)). The other
-half is Per-Layer Embeddings, Google's design from Gemma 3n, which is what
-lets a big model fit on a small chip.
+完整步骤、分区表、引脚与验收标准都在
+[`docs/zh-deploy.md`](docs/zh-deploy.md)。要点：
 
-Andrej Karpathy's [llama2.c](https://github.com/karpathy/llama2.c) is the
-reference for training a small language model and running it in plain C.
+1. 编译固件（Arduino IDE / CLI，自定义分区：app 2.75MB / model 13.13MB @0x2D0000）
+2. `esptool write_flash 0x2D0000 artifacts/zh-chat/model.bin`
+3. 烧固件，开机自检后即可用
 
-The fly graph comes from MaleCNS v1.0, the male Drosophila central nervous system
-connectome by the FlyEM Project at HHMI Janelia, the University of Cambridge, the
-MRC Laboratory of Molecular Biology and Google Research, used under CC BY 4.0.
-What was selected and changed is in
-[`docs/fly-connectome/ATTRIBUTION.md`](docs/fly-connectome/ATTRIBUTION.md).
+板子到手后：手机/电脑连板子热点 **`PLE-TinyLM`**（密码 `tinystory`）→ 开
+`http://192.168.4.1/` → 聊天框发消息，屏与网页同步逐字出字。也可以在网页里把
+板子接入家庭路由（凭据存 NVS，不写进固件），之后走局域网 IP 访问同一套 API。
+日常使用、故障排查见 [`docs/zh-usage.md`](docs/zh-usage.md)。
 
-## Measurements
+## 复现训练管线
 
-Detailed measurements and ablations are documented in `RESULTS.md`.
+| 步骤 | 脚本 | 产物 |
+| --- | --- | --- |
+| 对话蒸馏 | `research/zh/synth_chat.py` | 4,405 对问答/闲聊（本地 Qwen3.5-2B 教师，人设提示 + 模板问题） |
+| 语料打包 | `research/zh/make_chat.py` | 77,982 文档混合语料（故事 + 故事请求 + 对话）、重训 16384 BPE、loss mask/样本起点 |
+| 训练 | `research/tinystories/train.py` | 5000 步，val 3.3897（`runs/ple-zh-chat2-s0.pt`） |
+| 导出 + 验证 | `research/tinystories/export.py` + 三道 host gate | `artifacts/zh-chat/model.bin` 11.87MB，verify/staging/ppl 全绿 |
+
+每一步的完整命令、踩过的坑与实测数据都在
+[`PROGRESS.zh.md`](PROGRESS.zh.md)（滚动实验日志）和
+[`NEXT.zh.md`](NEXT.zh.md)（路线图）里。训练器、导出器与 C 推理运行时是上游
+通用件，英文/中文语料共用。
+
+## 原项目能力（保留）
+
+- **英文 TinyStories 模型（28.9M）**：`scripts/fetch_model.sh` +
+  `scripts/deploy.sh` 的官方模型流程仍可用。注意本仓库分区表已为中文模型 +
+  WiFi 重排（app 2.75MB / model 13.13MB @0x2D0000），14.9MB 的英文模型
+  需要回退分区表才能刷，见 `PROGRESS.zh.md`。
+- **果蝇连接组移植**：48,311 个神经元、9.46M 连接的雄果蝇中枢神经系统
+  （MaleCNS v1.0），固件在 `firmware/esp32_fly/`，未做改动，屏上逃蜘蛛演示
+  的全部细节见 [`docs/fly-connectome/README.md`](docs/fly-connectome/README.md)。
+
+## 仓库结构
+
+```
+research/zh/             中文管线：蒸馏、打包、字库、部署前工具
+research/tinystories/    训练器、导出器、采样器（上游通用，语料无关）
+runtime/                 llm.h —— 与 PyTorch 逐位对齐的 C 推理（上游）
+firmware/esp32_tinystories/  本模型固件：聊天网页、OpenAI API、串口、屏
+firmware/esp32_fly/      果蝇连接组固件（原项目，未改动）
+scripts/                 PC 测试服务器、串口桥、部署脚本
+docs/                    部署、使用、飞脑连接组文档
+```
+
+## 致谢
+
+本仓库站立在 [**slvDev/esp32-ai**](https://github.com/slvDev/esp32-ai)
+（Viacheslav Sierbov，MIT）的肩膀上：PLE 架构与内存分层、C 推理运行时
+`llm.h`、量化/导出/验证工具链、固件骨架、飞脑连接组移植与绝大多数工程判断
+都来自该项目。本仓库的贡献是中文语料管线、对话蒸馏与交互层。原项目的演示
+视频与英文模型（[Barista](https://huggingface.co/slvDev/esp32-ai-barista) /
+[TinyStories](https://huggingface.co/slvDev/esp32-ai-tinystories) /
+[Fly](https://huggingface.co/slvDev/esp32-ai-fly)）值得一看。
+
+- **TinyStories** 是训练小模型也能写出连贯文本的数据集思路（Ronen Eldan 与
+  Yuanzhi Li，Microsoft Research，[arXiv:2305.07759](https://arxiv.org/abs/2305.07759)）。
+- **Per-Layer Embeddings** 来自 Google 的
+  [Gemma 3n](https://ai.google.dev/gemma/docs/gemma-3n)，是把大模型塞进小设备的关键。
+- [Andrej Karpathy 的 llama2.c](https://github.com/karpathy/llama2.c) 是训练小
+  语言模型并用纯 C 推理的参照。
+- 对话数据由本地部署的 **Qwen3.5-2B** 教师蒸馏生成。
+- 果蝇连接组图来自 HHMI Janelia FlyEM Project 等机构的 MaleCNS v1.0
+  （CC BY 4.0），选取与修改说明见
+  [`docs/fly-connectome/ATTRIBUTION.md`](docs/fly-connectome/ATTRIBUTION.md)。
+
+## License
+
+MIT（继承自原项目，见 [LICENSE](LICENSE)）。
