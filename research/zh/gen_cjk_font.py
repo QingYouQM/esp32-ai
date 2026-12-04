@@ -23,6 +23,10 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CORPUS = os.path.join(ROOT, "data", "zh", "raw", "corpus.txt")
+# The chat corpus widens the character set beyond the stories (politeness and
+# question words the stories never use); absent here, those glyphs are blank
+# on the panel.
+CHAT_JSONL = os.path.join(ROOT, "data", "zh", "raw", "synth_chat.jsonl")
 OUT = os.path.join(ROOT, "firmware", "esp32_tinystories", "generated", "cjk_font.h")
 
 W = H = 16
@@ -50,14 +54,22 @@ def collect_chars():
     binary-search ordering. U+FFFD is a decode artefact, not a real glyph."""
     chars = set(chr(c) for c in range(32, 127))
     skipped = 0
-    with open(CORPUS, encoding="utf-8") as f:
-        for line in f:
+
+    def scan(lines):
+        nonlocal skipped
+        for line in lines:
             for ch in line:
                 cp = ord(ch)
                 if 127 < cp <= 0xFFFF and ch != "\ufffd":
                     chars.add(ch)
                 elif cp > 0xFFFF:
                     skipped += 1
+
+    with open(CORPUS, encoding="utf-8") as f:
+        scan(f)
+    if os.path.exists(CHAT_JSONL):
+        with open(CHAT_JSONL, encoding="utf-8") as f:
+            scan(f)  # one JSON pair per line: keys are ASCII, values are CJK
     if skipped:
         print(f"skipped {skipped} astral-plane chars")
     return sorted(chars, key=ord)

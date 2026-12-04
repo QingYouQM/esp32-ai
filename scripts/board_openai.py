@@ -10,7 +10,7 @@ queue on a lock instead of failing.
 
     from openai import OpenAI
     c = OpenAI(base_url="http://127.0.0.1:8001/v1", api_key="x")
-    r = c.chat.completions.create(model="esp32-zh-story4",
+    r = c.chat.completions.create(model="esp32-zh-chat1",
                                   messages=[{"role": "user", "content": "一天，"}])
 
 The board side is the serial control channel added to esp32_tinystories.ino:
@@ -87,7 +87,7 @@ $('go').onclick=async()=>{
   try{
     const r=await fetch('/v1/chat/completions',{
       method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({model:'esp32-zh-story4',stream:true,
+      body:JSON.stringify({model:'esp32-zh-chat1',stream:true,
         messages:[{role:'user',content:$('p').value}]})
     });
     if(!r.ok)throw new Error(await r.text());
@@ -145,12 +145,13 @@ def lan_addresses():
 
 
 def as_chat_text(payload):
-    """The story prefix: the last user turn, and nothing else.
+    """The last user turn, wrapped in the chat shell the model answers in.
 
-    System prompts and earlier turns are dropped on purpose. This model only
-    continues Chinese TinyStories-style prose - it cannot follow instructions -
-    so a system prompt would just burn the board's 32-token prompt budget and
-    push the user's actual words out of the window.
+    System prompts and earlier turns are dropped on purpose: the board holds
+    one turn at a time (single-turn Q&A, DEV_SEQ caps the window), so history
+    would just push the user's actual words out of the 64-token prompt budget.
+    The 问：…\n答： shell is what the firmware's own HTTP path wraps too; the
+    P command primes ids verbatim, so the host applies it here.
     """
     turns = []
     for m in payload.get("messages") or []:
@@ -166,8 +167,8 @@ def as_chat_text(payload):
             turns.append((str(m.get("role") or ""), content.strip()))
     for role, text in reversed(turns):
         if role == "user":
-            return text
-    return turns[-1][1] if turns else ""
+            return f"问：{text.strip()}\n答："
+    return f"问：{turns[-1][1].strip()}\n答：" if turns else ""
 
 
 def find_board_port():
@@ -181,7 +182,7 @@ def find_board_port():
 class BoardState:
     """One board, one story at a time; everything else queues behind the lock."""
 
-    model_name = "esp32-zh-story4"
+    model_name = "esp32-zh-chat1"
     default_prompt = "一天，"
 
     def __init__(self, port, tokenizer_path, prompt_max=32):

@@ -268,22 +268,4 @@ static RouteHit route_text(const char *text) {
   return h;
 }
 
-// True when the text reads like a question rather than a story opening. Used
-// only for the fallback: an unknown question gets a clarify reply, an unknown
-// opening still goes to the model (continuation must keep working).
-static bool route_is_question(const char *text) {
-  if (!text) return false;
-  if (strstr(text, "？") || strstr(text, "?")) return true;
-  size_t n = strlen(text);
-  if (n >= 3 && (!strncmp(text + n - 3, "吗", 3) || !strncmp(text + n - 3, "呢", 3)))
-    return true;
-  // Request-shaped words, not just question marks: "帮我写代码" is not a story
-  // opening, and pretending it is would make the board start narrating.
-  static const char *Q[] = {"怎么", "为什么", "是不是", "能不能", "可以吗", "什么", "哪",
-                            "帮我", "请帮", "写代码", "翻译", "解释", "介绍", "查一下"};
-  for (int i = 0; i < (int)(sizeof(Q) / sizeof(Q[0])); i++)
-    if (strstr(text, Q[i])) return true;
-  return false;
-}
-
 #endif

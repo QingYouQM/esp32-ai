@@ -1,17 +1,18 @@
 """OpenAI-compatible HTTP endpoint for a trained PLE checkpoint.
 
 Speaks enough of the OpenAI wire protocol that the official SDKs work
-(client.chat.completions.create, streaming included), but the model is a Chinese
-story LM trained on continuous documents: there is no chat template and no
-instruction tuning, so the request text is used verbatim as the prefix and the
-reply is whatever continuation the model writes. Do not expect it to follow
-instructions -- send it an opening and it writes a story.
+(client.chat.completions.create, streaming included). The zh-chat checkpoints
+are true single-turn chat models: /v1/chat/completions wraps the last user
+turn in the 问：…\\n答： shell the model was trained on and the reply is the
+answer; /v1/completions feeds the prompt verbatim, which hits the plain story
+continuation register the corpus also kept (send "一天，" and it writes a
+story, exactly like the board's story button).
 
     python scripts/serve_openai.py --port 8000
     curl http://127.0.0.1:8000/v1/models
 
 Endpoints:
-    GET  /                        (phone-friendly page, streams a story)
+    GET  /                        (phone-friendly page: chat box + story mode)
     GET  /v1/models
     POST /v1/completions
     POST /v1/chat/completions     (stream=true -> server-sent events)
@@ -77,23 +78,26 @@ button.ghost{background:#22222f;color:#bbb;margin-left:8px}
 .foot{color:#6d6d84;font-size:12px;margin-top:18px;line-height:1.7}
 </style>
 <h1>PLE TinyLM</h1>
-<div class="sub">中文故事模型 · 续写式生成 · 同一 WiFi 下的任何设备直接打开这个地址就能用</div>
+<div class="sub">中文对话 + 故事模型 · 单轮问答 · 同一 WiFi 下的任何设备直接打开这个地址就能用</div>
 
-<label>故事开头（模型从这里往下写）</label>
-<textarea id="p">一天，</textarea>
+<label>问点什么（勾选「续写模式」则作为故事开头往下写）</label>
+<textarea id="p">你好呀，你是谁？</textarea>
 
 <div class="row">
   <div><label>长度（token）</label>
-    <input id="n" type="number" value="230" min="16" max="460"></div>
-  <div><label>温度 <span id="tv">0.3</span>（0 = 每次结果相同）</label>
-    <input id="t" type="range" min="0" max="1" step="0.1" value="0.3"></div>
+    <input id="n" type="number" value="120" min="16" max="460"></div>
+  <div><label>温度 <span id="tv">0.7</span>（0 = 每次结果相同）</label>
+    <input id="t" type="range" min="0" max="1" step="0.1" value="0.7"></div>
 </div>
+<label style="display:flex;align-items:center;gap:8px;margin-top:10px">
+  <input id="raw" type="checkbox" style="width:auto"> 续写模式（裸 prompt，不走问/答模板，试试「一天，」）
+</label>
 
-<button id="go">生成文章</button>
+<button id="go">发送</button>
 <button id="cp" class="ghost">复制</button><span id="st"></span>
-<div id="out">点「生成文章」，字会一个个长出来。</div>
-<div class="foot">这是纯续写模型：没有对话模板，听不懂“写一篇关于猫的文章”这种指令，只顺着你给的开头写。
-若一直卡在“生成中”，去 Windows 防火墙允许 Python 访问专用网络。</div>
+<div id="out">点「发送」，字会一个个长出来。</div>
+<div class="foot">默认聊天模式：输入会包进「问：…\n答：」模板，模型以小故事机的口吻回答。
+续写模式则原样作为前缀续写故事。若一直卡在“生成中”，去 Windows 防火墙允许 Python 访问专用网络。</div>
 
 <script>
 const $=id=>document.getElementById(id);
@@ -105,16 +109,19 @@ $('go').onclick=async()=>{
   if(busy)return;
   busy=true;$('go').disabled=true;$('out').textContent='';$('st').textContent='生成中…';
   const t0=performance.now();
+  const raw=$('raw').checked;
   try{
-    const r=await fetch('/v1/chat/completions',{
+    const body=raw
+      ? {model:MODEL,stream:true,prompt:$('p').value,
+         max_tokens:Math.max(16,Math.min(460,parseInt($('n').value)||120)),
+         temperature:parseFloat($('t').value),repetition_penalty:1.3}
+      : {model:MODEL,stream:true,
+         messages:[{role:'user',content:$('p').value}],
+         max_tokens:Math.max(16,Math.min(460,parseInt($('n').value)||120)),
+         temperature:parseFloat($('t').value),repetition_penalty:1.3};
+    const r=await fetch(raw?'/v1/completions':'/v1/chat/completions',{
       method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({
-        model:MODEL,stream:true,
-        messages:[{role:'user',content:$('p').value}],
-        max_tokens:Math.max(16,Math.min(460,parseInt($('n').value)||230)),
-        temperature:parseFloat($('t').value),
-        repetition_penalty:1.3
-      })
+      body:JSON.stringify(body)
     });
     if(!r.ok)throw new Error(await r.text());
     const rd=r.body.getReader(),dec=new TextDecoder();
@@ -130,7 +137,7 @@ $('go').onclick=async()=>{
         if(line==='[DONE]'){done=true;break;}
         const j=JSON.parse(line);
         const c=j.choices&&j.choices[0];
-        const s=c&&c.delta&&c.delta.content;
+        const s=c&&(c.delta&&c.delta.content!==undefined?c.delta.content:c.text);
         if(s){$('out').textContent+=s;chars+=s.length;}
         if(c&&c.finish_reason)done=true;
       }
@@ -282,7 +289,14 @@ class State:
             # partial sequence yields U+FFFD, so hold a trailing replacement
             # character back: the next token completes it and the prefix diff
             # below then emits the real character instead.
-            sent = ""
+            #
+            # `sent` starts at the prompt's own text, not empty: the client
+            # wants only what the model wrote (the chat shell 问：…\n答： must
+            # not echo back; completions mode likewise returns just the
+            # continuation, OpenAI-style). Byte-level decode is a byte-string
+            # concatenation, so the full sequence always starts with exactly
+            # the prompt's text.
+            sent = self.tok.decode(list(ids))
             for t in iter_tokens(self.model, ids, budget, temperature, top_k, top_p,
                                  repetition_penalty, self.stop_token):
                 ids.append(t)
@@ -320,11 +334,12 @@ class State:
 
 
 def as_chat_text(payload):
-    """The story prefix this model continues: the last user turn, nothing else.
+    """The chat register: the last user turn wrapped in the 问：…\\n答： shell.
 
-    System prompts and earlier turns are dropped on purpose. The model writes
-    Chinese TinyStories-style prose and cannot follow instructions, so a system
-    prompt would only eat the context window and steer the story off-course.
+    System prompts and earlier turns are dropped on purpose -- the board holds
+    one turn at a time and this server mirrors that, so a system prompt would
+    only eat the context window. The shell is what the model was trained to
+    answer in; the reply comes back as plain answer text.
     """
     turns = []
     for m in payload.get("messages") or []:
@@ -340,8 +355,8 @@ def as_chat_text(payload):
             turns.append((str(m.get("role") or ""), content.strip()))
     for role, text in reversed(turns):
         if role == "user":
-            return text
-    return turns[-1][1] if turns else ""
+            return f"问：{text.strip()}\n答："
+    return f"问：{turns[-1][1].strip()}\n答：" if turns else ""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -525,13 +540,13 @@ def lan_addresses():
 
 def serve():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--run", default=str(ROOT / "runs/ple-zh-story4-s0.pt"))
-    ap.add_argument("--tokenizer", default=str(ROOT / "artifacts/zh/tokenizer.json"))
+    ap.add_argument("--run", default=str(ROOT / "runs/ple-zh-chat2-s0.pt"))
+    ap.add_argument("--tokenizer", default=str(ROOT / "artifacts/zh-chat/tokenizer.json"))
     ap.add_argument("--host", default="0.0.0.0",
                     help="0.0.0.0 = reachable from other devices; 127.0.0.1 = this PC only")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
-    ap.add_argument("--name", default="ple-zh-story4", help="model id reported to clients")
+    ap.add_argument("--name", default="esp32-zh-chat1", help="model id reported to clients")
     ap.add_argument("--default-prompt", default="一天，",
                     help="prefix used when the request carries no text")
     ap.add_argument("--max-tokens", type=int, default=400,

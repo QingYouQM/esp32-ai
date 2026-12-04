@@ -1,37 +1,52 @@
-# 中文模型烧录部署（esp32_tinystories + artifacts/zh）
+# 中文模型烧录部署（esp32_tinystories + artifacts/zh-chat）
 
-状态：story4 模型与解码表已就绪并通过全部 host gate（2026-11-08），等板子到手按本文执行。
+状态：**zh-chat2 对话模型**已就绪并通过全部 host gate（2026-12-04），按本文执行刷机。
+前代 story4 续写模型的产物仍在 `artifacts/zh/`（分区表不同版本不兼容，见"已知边界"）。
+
+v2 对话模型差异（相对 story4 部署文档）：
+- 模型产物在 `artifacts/zh-chat/`（11.87MB，架构同 story4，分区表不变）
+- `PROMPT_IDS = {536, 258}`（「一天，」，zh-chat2 tokenizer）
+- 交互新增：网页聊天输入框（`POST /chat`）、串口 `Q <text>` 命令（板端自己包
+  `问：…\n答：` 壳）、API 未知问题交给模型（不再拒绝）；`/start`「再来一篇」
+  仍走故事续写 register
+- `SERIAL_PROMPT_MAX` 32→64、`MIN_CHAT_TOKENS 10`、`EOT_ID 0`
+- 字库 4,839 字形 / 151KB（对话语料新增 825 字）；vocab.h 124KB；bpe_encode.h 16,127 merges
 
 ## 产物清单
 
 | 文件 | 用途 |
 |---|---|
-| `model.bin` | int4 权重，烧进 flash `model` 分区（0x2D0000），11.87MB / 分区 13.13MB |
-| `tokenizer.json` | 导出时校验过的自训 BPE 16384（与 story3 训练指纹一致） |
-| `golden.txt` / `golden.npz` | PyTorch 4-bit 模型 last-pos logits 参考 |
-| `verify.exe` / `staging_verify.exe` / `ppl_int8.exe` / `ppl_fp32.exe` | host gate 工具（w64devkit gcc 16.2 编译） |
+| `artifacts/zh-chat/model.bin` | int4 权重，烧进 flash `model` 分区（0x2D0000），11.87MB / 分区 13.13MB |
+| `artifacts/zh-chat/tokenizer.json` | 导出时校验过的自训 BPE 16384（zh-chat2 语料指纹） |
+| `artifacts/zh-chat/golden.txt` / `golden.npz` | PyTorch 4-bit 模型 last-pos logits 参考 |
+| `artifacts/zh/verify.exe` / `staging_verify.exe` / `ppl_int8.exe` / `ppl_fp32.exe` | host gate 工具（与模型无关，w64devkit gcc 编译；ppl 需传 `data/zh-chat/vocab-16384/val.bin`） |
 
-`firmware/esp32_tinystories/generated/vocab.h` 已是中文版（16384 token，126KB blob）。
-该目录被 .gitignore 排除，新环境需重新生成：
+`firmware/esp32_tinystories/generated/`（vocab.h / bpe_encode.h / cjk_font.h）均已按
+zh-chat2 重新生成并通过 BPE parity 10/10。该目录被 .gitignore 排除，新环境重新生成：
 ```
-python firmware/esp32_tinystories/tools/generate_vocab.py --tokenizer artifacts/zh/tokenizer.json
+python firmware/esp32_tinystories/tools/generate_vocab.py --tokenizer artifacts/zh-chat/tokenizer.json
+python firmware/esp32_tinystories/tools/generate_bpe_encode.py --tokenizer artifacts/zh-chat/tokenizer.json
+python firmware/esp32_tinystories/tools/check_bpe_parity.py --tokenizer artifacts/zh-chat/tokenizer.json --gcc <gcc路径>
+python research/zh/gen_cjk_font.py
 ```
 
-板子自带 API 后还需要编码表（16,127 条 merge，编译后约 129KB flash）：
-```
-python firmware/esp32_tinystories/tools/generate_bpe_encode.py --tokenizer artifacts/zh/tokenizer.json
-python firmware/esp32_tinystories/tools/check_bpe_parity.py --gcc <w64devkit>/bin/gcc.exe
-```
-第二条在 PC 上编译 `bpe_encode.h` 并与 `tokenizers` 逐 id 对比，10 条样本必须全绿。
-
-## 已通过的验收记录（story4，新语料 59,721 篇 / 7.2M token 重训）
+## 已通过的验收记录（zh-chat2 对话模型，2026-12-04）
 
 - verify.c：C int4 路径 vs PyTorch golden，max|diff|=1e-5，top-1 一致 → PASS
 - staging_verify.c：int8 驻留 == int4、钩子分发 57/57、头部校验全绿 → PASS (0 failures)
-- ppl（`data/zh/vocab-16384/val.bin`）：fp32 CE 3.0897 / int8 CE 3.0904，量化代价 +0.0007 nats
-  （训练 fp32 val 3.0088 / ppl 20.26，int4 代价 ~0.08）
-- PC 贪婪解码 + 重复惩罚 1.30（temperature 0，与板端 argmax+penalty 一致）：
-  复读消失，故事完整成篇（打雷→害怕→安慰→松口气，~200 字），主人公稳定
+- ppl（`data/zh-chat/vocab-16384/val.bin`）：fp32 = int8 = 3.6448（int8 激活代价 0.0000 nats；
+  训练 fp32 val 3.3897 / ppl 29.66）
+- PC 采样验收（temperature 0.7 / top-k 20 / 惩罚 1.30，即板端模式）：
+  - 对话格式全对：`问：…\n答：` 壳 + EOT 自停，无一串轮
+  - 身份问答达标（"我会把故事讲给你听！"）；闲聊比 v1 明显改善，偶有词不达意
+  - 故事请求成篇（~160 字完整故事弧）；纯故事续写 register 完好
+- 验收命令（PC 端，与板端同参）：
+  ```
+  python -m research.tinystories.sample --run runs/ple-zh-chat2-s0.pt \
+    --tokenizer data/zh-chat/vocab-16384/tokenizer.json \
+    --prompt "问：你好呀，你是谁？\n答：" --tokens 120 --temperature 0.7 \
+    --repetition-penalty 1.3 --samples 3
+  ```
 
 ## 已做的中文适配
 
@@ -84,7 +99,7 @@ PSRAM 终账：core int8 3.0MB + KV 3.15MB + logits 0.06MB ≈ 6.2MB / 8MB，余
      （app 2.75MB / model 13.13MB @0x2D0000 / coredump）。
 2. **烧模型分区**：
    ```
-   esptool --chip esp32s3 --port <COM口> --baud 921600 write_flash 0x2D0000 artifacts/zh/model.bin
+   esptool --chip esp32s3 --port <COM口> --baud 921600 write_flash 0x2D0000 artifacts/zh-chat/model.bin
    ```
 3. **烧固件**：
    ```
@@ -102,12 +117,22 @@ PSRAM 终账：core int8 3.0MB + KV 3.15MB + logits 0.06MB ≈ 6.2MB / 8MB，余
    - 串口应打印 `wifi : AP "PLE-TinyLM" / "tinystory"  ip 192.168.4.1`
    - 实测一遍约 203 字符 / 102 token / 34.6 秒 / 2.84 tok/s
 
-## 已知边界
+5. **网页验收**（连板子自带热点）：
+   - 手机/电脑连 `PLE-TinyLM`（密码 `tinystory`），浏览器开 `http://192.168.4.1/`
+   - 聊天输入框发一句（如 `你好呀，你是谁？`）→ 网页和屏幕逐字出回复（约 10~30s，回答 20~80 字）
+   - 点「再来一篇」→ 逐字出故事，约 35 秒后 EOT 自停，网页显示 tok/s
+   - 串口应打印 `wifi : AP "PLE-TinyLM" / "tinystory"  ip 192.168.4.1`
+6. **串口验收**（115200，API 帧模式）：`Q 天为什么是蓝色的？` → `<<<BEGIN` … 回复 … `<<<END`；
+   `S` 仍是故事模式；`P <ids>` 为主机预编码入口（host 侧包壳）
 
-- 模型质量：新语料 + 重复惩罚后，主人公漂移与贪婪复读均已解决；
-  剩余瑕疵是偶发的语义小跳跃（3M 参数天花板），升级需换更强教师或加参数
-- 端侧中文输入未做（`runtime/bpe_tokenizer.h` 仍 ASCII-only）；prompt 烘焙在固件里
-- greedy 生成确定性输出，同一 prompt 永远同一篇故事（实测两次冷启动逐字相同）
-- 但 int4 组量化 + int8 激活会让板端与 PC fp32 基线在低置信度位置分叉
-  （实测「闪电划破」之后走向不同，ppl gate 记录的 int4 代价 ~0.08 nats）；
-  验收看「前 10~15 字一致 + EOT 自停 + 成篇 + 173±20 汉字」，不要逐字对账
+## 已知边界（zh-chat2）
+
+- 闲聊语义：短回复偶有词不达意（3M 参数天花板，v2 已比 v1 明显改善）
+- 诚实性：问语料域外的事实性问题会顺着聊而不是承认不知道（v1/v2 均未学会，需 v3 数据）
+- 故事质量：同 story4 的天花板（偶发语义小跳跃、他/她混用）
+- int4 组量化 + int8 激活会让板端与 PC fp32 基线在低置信度位置分叉；
+  对话验收看「格式正确（答：壳 + EOT 自停）+ 人设一致 + 语义大体贴题」，
+  不要逐字对账
+- `runtime/bpe_tokenizer.h`（host 侧 ASCII-only 那份）与板端无关：板端编码走
+  生成的 `bpe_encode.h`（byte-level UTF-8，parity 10/10）
+- 旧 story4 模型（`artifacts/zh/`）与本版共用分区表，可随时互相重刷

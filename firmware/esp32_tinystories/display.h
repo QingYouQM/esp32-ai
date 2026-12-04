@@ -225,7 +225,7 @@ static void display_stats(float tok_s, float ms) {
   tft.setCursor(4, 10);  tft.print("ESP32-S3");
   tft.setCursor(4, 40);  tft.print("PLE TinyLM");
   tft.setCursor(4, 90);  tft.print("22.9M params");
-  tft.setCursor(4, 120); tft.print("zh-story4");
+  tft.setCursor(4, 120); tft.print("zh-chat");
   tft.setTextSize(3);
   tft.setCursor(4, 170); tft.print(tok_s, 1); tft.print(" t/s");
   tft.setTextSize(2);
