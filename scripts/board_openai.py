@@ -183,7 +183,7 @@ class BoardState:
     """One board, one story at a time; everything else queues behind the lock."""
 
     model_name = "esp32-zh-chat1"
-    default_prompt = "一天，"
+    default_prompt = "问：给我讲个故事吧。\n答："
 
     def __init__(self, port, tokenizer_path, prompt_max=32):
         self.tok = Tokenizer.from_file(str(tokenizer_path))

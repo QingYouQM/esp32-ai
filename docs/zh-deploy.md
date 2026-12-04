@@ -5,12 +5,16 @@
 
 v2 对话模型差异（相对 story4 部署文档）：
 - 模型产物在 `artifacts/zh-chat/`（11.87MB，架构同 story4，分区表不变）
-- `PROMPT_IDS = {536, 258}`（「一天，」，zh-chat2 tokenizer）
-- 交互新增：网页聊天输入框（`POST /chat`）、串口 `Q <text>` 命令（板端自己包
-  `问：…\n答：` 壳）、API 未知问题交给模型（不再拒绝）；`/start`「再来一篇」
-  仍走故事续写 register
-- `SERIAL_PROMPT_MAX` 32→64、`MIN_CHAT_TOKENS 10`、`EOT_ID 0`
+- `PROMPT_IDS = {485, 319, 1472, 3132, 988, 264, 199, 564, 319}`
+  （「问：给我讲个故事吧。\n答：」，zh-chat2 tokenizer——**所有入口统一聊天模式**：
+  网页聊天框、`/start` 故事按钮、串口 `S`、无 prompt 兜底全部落在这个壳里）
+- 交互：网页聊天输入框（`POST /chat`）、串口 `Q <text>`（板端自己包壳）、
+  API 未知问题交给模型（不再拒绝）；`MIN_REPLY_TOKENS 10`（统一 EOT 门限，
+  原 `MIN_STORY_TOKENS 70` 已删）
+- `SERIAL_PROMPT_MAX` 32→64、`EOT_ID 0`
 - 字库 4,839 字形 / 151KB（对话语料新增 825 字）；vocab.h 124KB；bpe_encode.h 16,127 merges
+- PC 测试服务器 `scripts/serve_openai.py` 只有 `/v1/chat/completions`（自动包壳），
+  无续写端点
 
 ## 产物清单
 

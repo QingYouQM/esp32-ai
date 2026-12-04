@@ -2,19 +2,17 @@
 
 Speaks enough of the OpenAI wire protocol that the official SDKs work
 (client.chat.completions.create, streaming included). The zh-chat checkpoints
-are true single-turn chat models: /v1/chat/completions wraps the last user
-turn in the 问：…\\n答： shell the model was trained on and the reply is the
-answer; /v1/completions feeds the prompt verbatim, which hits the plain story
-continuation register the corpus also kept (send "一天，" and it writes a
-story, exactly like the board's story button).
+are single-turn chat models: the last user turn is wrapped in the 问：…\\n答：
+shell the model was trained on and the reply is the answer text. There is no
+raw-continuation endpoint; to watch the model continue an opening, pass the
+opening as the user message or use sample.py.
 
     python scripts/serve_openai.py --port 8000
     curl http://127.0.0.1:8000/v1/models
 
 Endpoints:
-    GET  /                        (phone-friendly page: chat box + story mode)
+    GET  /                        (phone-friendly page: chat box)
     GET  /v1/models
-    POST /v1/completions
     POST /v1/chat/completions     (stream=true -> server-sent events)
     GET  /healthz
 
@@ -78,9 +76,9 @@ button.ghost{background:#22222f;color:#bbb;margin-left:8px}
 .foot{color:#6d6d84;font-size:12px;margin-top:18px;line-height:1.7}
 </style>
 <h1>PLE TinyLM</h1>
-<div class="sub">中文对话 + 故事模型 · 单轮问答 · 同一 WiFi 下的任何设备直接打开这个地址就能用</div>
+<div class="sub">中文对话模型 · 单轮问答 · 同一 WiFi 下的任何设备直接打开这个地址就能用</div>
 
-<label>问点什么（勾选「续写模式」则作为故事开头往下写）</label>
+<label>问点什么（也可以要故事：「讲一个关于小猫的故事」）</label>
 <textarea id="p">你好呀，你是谁？</textarea>
 
 <div class="row">
@@ -89,15 +87,12 @@ button.ghost{background:#22222f;color:#bbb;margin-left:8px}
   <div><label>温度 <span id="tv">0.7</span>（0 = 每次结果相同）</label>
     <input id="t" type="range" min="0" max="1" step="0.1" value="0.7"></div>
 </div>
-<label style="display:flex;align-items:center;gap:8px;margin-top:10px">
-  <input id="raw" type="checkbox" style="width:auto"> 续写模式（裸 prompt，不走问/答模板，试试「一天，」）
-</label>
 
 <button id="go">发送</button>
 <button id="cp" class="ghost">复制</button><span id="st"></span>
 <div id="out">点「发送」，字会一个个长出来。</div>
-<div class="foot">默认聊天模式：输入会包进「问：…\n答：」模板，模型以小故事机的口吻回答。
-续写模式则原样作为前缀续写故事。若一直卡在“生成中”，去 Windows 防火墙允许 Python 访问专用网络。</div>
+<div class="foot">输入会被包进「问：…\n答：」模板，模型以小故事机的口吻回答。
+若一直卡在“生成中”，去 Windows 防火墙允许 Python 访问专用网络。</div>
 
 <script>
 const $=id=>document.getElementById(id);
@@ -109,19 +104,15 @@ $('go').onclick=async()=>{
   if(busy)return;
   busy=true;$('go').disabled=true;$('out').textContent='';$('st').textContent='生成中…';
   const t0=performance.now();
-  const raw=$('raw').checked;
   try{
-    const body=raw
-      ? {model:MODEL,stream:true,prompt:$('p').value,
-         max_tokens:Math.max(16,Math.min(460,parseInt($('n').value)||120)),
-         temperature:parseFloat($('t').value),repetition_penalty:1.3}
-      : {model:MODEL,stream:true,
-         messages:[{role:'user',content:$('p').value}],
-         max_tokens:Math.max(16,Math.min(460,parseInt($('n').value)||120)),
-         temperature:parseFloat($('t').value),repetition_penalty:1.3};
-    const r=await fetch(raw?'/v1/completions':'/v1/chat/completions',{
+    const r=await fetch('/v1/chat/completions',{
       method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify(body)
+      body:JSON.stringify({
+        model:MODEL,stream:true,
+        messages:[{role:'user',content:$('p').value}],
+        max_tokens:Math.max(16,Math.min(460,parseInt($('n').value)||120)),
+        temperature:parseFloat($('t').value),repetition_penalty:1.3
+      })
     });
     if(!r.ok)throw new Error(await r.text());
     const rd=r.body.getReader(),dec=new TextDecoder();
@@ -137,7 +128,7 @@ $('go').onclick=async()=>{
         if(line==='[DONE]'){done=true;break;}
         const j=JSON.parse(line);
         const c=j.choices&&j.choices[0];
-        const s=c&&(c.delta&&c.delta.content!==undefined?c.delta.content:c.text);
+        const s=c&&c.delta&&c.delta.content;
         if(s){$('out').textContent+=s;chars+=s.length;}
         if(c&&c.finish_reason)done=true;
       }
@@ -255,21 +246,17 @@ def trim_for_stops(text, stops):
 
 
 class State:
-    def __init__(self, model, tok, cfg, model_name, default_prompt, max_new_cap):
+    def __init__(self, model, tok, cfg, model_name, max_new_cap):
         self.model = model
         self.tok = tok
         self.cfg = cfg
         self.model_name = model_name
-        self.default_prompt = default_prompt
         self.max_new_cap = max_new_cap
         self.stop_token = tok.token_to_id(STOP_HTML)
         self.lock = threading.Lock()
 
     def prompt_ids(self, text):
-        text = (text or "").strip()
-        if not text:
-            text = self.default_prompt
-        return self.tok.encode(text).ids
+        return self.tok.encode((text or "").strip()).ids
 
     def run(self, text, max_tokens, temperature, top_k, top_p,
             repetition_penalty, stops, on_delta):
@@ -292,8 +279,7 @@ class State:
             #
             # `sent` starts at the prompt's own text, not empty: the client
             # wants only what the model wrote (the chat shell 问：…\n答： must
-            # not echo back; completions mode likewise returns just the
-            # continuation, OpenAI-style). Byte-level decode is a byte-string
+            # not echo back). Byte-level decode is a byte-string
             # concatenation, so the full sequence always starts with exactly
             # the prompt's text.
             sent = self.tok.decode(list(ids))
@@ -441,19 +427,17 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as e:
             return self._error(400, str(e))
         if path == "/v1/chat/completions":
-            self._completion(payload, chat=True)
-        elif path == "/v1/completions":
-            self._completion(payload, chat=False)
+            self._completion(payload)
         else:
             self._error(404, f"no route {path}", "not_found")
 
-    def _completion(self, payload, chat):
+    def _completion(self, payload):
         st = self.state
-        text = as_chat_text(payload) if chat else payload.get("prompt", "")
-        if isinstance(text, list):  # completions accepts a list of prompts
-            text = text[0] if text else ""
-        if not isinstance(text, str):
-            return self._error(400, "prompt/messages must be text")
+        text = as_chat_text(payload)
+        if not text.strip():
+            return self._error(400, "no message text in request body: send "
+                                    "{\"messages\":[{\"role\":\"user\","
+                                    "\"content\":\"你好\"}]}")
 
         max_tokens = int(payload.get("max_tokens") or payload.get("max_completion_tokens") or 200)
         temperature = float(payload.get("temperature", 0.8))
@@ -463,37 +447,30 @@ class Handler(BaseHTTPRequestHandler):
         stops = make_stop_matcher(payload.get("stop"))
         stream = bool(payload.get("stream"))
 
-        cid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
+        cid = "chatcmpl-" + uuid.uuid4().hex[:24]
         created = int(time.time())
         base = {"id": cid, "created": created, "model": st.model_name}
 
         t0 = time.time()
         if stream:
             self._sse_open()
-            if chat:
-                first = dict(base, object="chat.completion.chunk", choices=[{
-                    "index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}])
-                self._sse_send(first)
-                on_delta = lambda s: self._sse_send(dict(base, object="chat.completion.chunk", choices=[{
-                    "index": 0, "delta": {"content": s}, "finish_reason": None}]))
-            else:
-                on_delta = lambda s: self._sse_send(dict(base, object="text_completion", choices=[{
-                    "index": 0, "text": s, "logprobs": None, "finish_reason": None}]))
+            first = dict(base, object="chat.completion.chunk", choices=[{
+                "index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}])
+            self._sse_send(first)
+            on_delta = lambda s: self._sse_send(dict(base, object="chat.completion.chunk", choices=[{
+                "index": 0, "delta": {"content": s}, "finish_reason": None}]))
             try:
                 n, reason = st.run(text, max_tokens, temperature, top_k, top_p,
                                    penalty, stops, on_delta)
             except (BrokenPipeError, ConnectionResetError):
                 self.log_message("client went away mid-stream")
                 return
-            last = dict(base, object="chat.completion.chunk" if chat else "text_completion",
-                        choices=[{"index": 0,
-                                  **({"delta": {}} if chat else {"text": ""}),
-                                  "finish_reason": reason}])
+            last = dict(base, object="chat.completion.chunk",
+                        choices=[{"index": 0, "delta": {}, "finish_reason": reason}])
             self._sse_send(last)
             self._sse_send("[DONE]")
             dt = max(time.time() - t0, 1e-6)
-            self.log_message("%s %d tokens in %.2fs (%.1f tok/s)", "chat" if chat else "completion",
-                             n, dt, n / dt)
+            self.log_message("%s %d tokens in %.2fs (%.1f tok/s)", "chat", n, dt, n / dt)
             return
 
         chunks = []
@@ -501,21 +478,15 @@ class Handler(BaseHTTPRequestHandler):
                            penalty, stops, chunks.append)
         out = "".join(chunks)
         prompt_tokens = len(st.prompt_ids(text))
-        if chat:
-            choice = {"index": 0, "message": {"role": "assistant", "content": out},
-                      "logprobs": None, "finish_reason": reason}
-            obj = "chat.completion"
-        else:
-            choice = {"index": 0, "text": out, "logprobs": None, "finish_reason": reason}
-            obj = "text_completion"
-        self._send_json(200, dict(base, object=obj, choices=[choice], usage={
+        choice = {"index": 0, "message": {"role": "assistant", "content": out},
+                  "logprobs": None, "finish_reason": reason}
+        self._send_json(200, dict(base, object="chat.completion", choices=[choice], usage={
             "prompt_tokens": prompt_tokens,
             "completion_tokens": n,
             "total_tokens": prompt_tokens + n,
         }))
         dt = max(time.time() - t0, 1e-6)
-        self.log_message("%s %d tokens in %.2fs (%.1f tok/s)", "chat" if chat else "completion",
-                         n, dt, n / dt)
+        self.log_message("%s %d tokens in %.2fs (%.1f tok/s)", "chat", n, dt, n / dt)
 
 
 def lan_addresses():
@@ -547,8 +518,6 @@ def serve():
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     ap.add_argument("--name", default="esp32-zh-chat1", help="model id reported to clients")
-    ap.add_argument("--default-prompt", default="一天，",
-                    help="prefix used when the request carries no text")
     ap.add_argument("--max-tokens", type=int, default=400,
                     help="upper bound for a single request (device uses 230)")
     ap.add_argument("--skip-tokenizer-check", action="store_true")
@@ -557,7 +526,7 @@ def serve():
     device = pick_device(args.device)
     model, tok, ck = load_model(args.run, args.tokenizer, device,
                                 not args.skip_tokenizer_check)
-    state = State(model, tok, model.cfg, args.name, args.default_prompt, args.max_tokens)
+    state = State(model, tok, model.cfg, args.name, args.max_tokens)
     Handler.state = state
 
     b = model.param_budget()

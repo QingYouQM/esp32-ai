@@ -373,6 +373,17 @@ checkpoint 记录 sha 36880468…可追溯）——教训：重打包前先导�
   （ColoFulBomb）的 Arduino IDE 下、core 3.3.12，该环境已清理。编译+刷机按
   `docs/zh-deploy.md` 在 Arduino IDE 重做（core 需重装 3.3.x）
 
+### 全聊天模式统一（2026-12-04 晚，用户拍板）
+
+删除续写模式，所有入口走 `问：…\n答：` 壳：
+- 固件：`PROMPT_IDS` 换成烘焙的故事请求（9 个 id，「问：给我讲个故事吧。\n答：」），
+  「再来一篇」按钮、串口 `S`、无 prompt 兜底全部落到它；`OPENERS` 裸开头数组、
+  `MIN_STORY_TOKENS 70`、`g_chat_run` 双模式开关整体删除（统一 `MIN_REPLY_TOKENS 10`）
+- PC 服务器 `serve_openai.py`：`/v1/completions` 端点删除（404），网页复选框删除，
+  空 messages 返回 400；实测聊天正常（28+ tok/s）
+- `board_openai.py` 空文本兜底改为同一个故事请求壳
+- 模型文件不变——语料里的故事文档保留（模型仍会讲故事，只是所有交互都从聊天壳进）
+
 
 
 
