@@ -144,7 +144,7 @@ docs/                    部署、使用、飞脑连接组文档
 - 对话数据由本地部署的 **Qwen3.5-2B** 教师蒸馏生成。
 - 本仓库从语料管线、对话蒸馏到固件交互层的部分修改与改进由两个 AI 编码智能体
   协助完成：[**OpenCode**](https://opencode.ai) 与
-  [**CodeBuddy**](https://codebuddy.ai)（腾讯云）。
+  [**CodeBuddy**](https://copilot.tencent.com)（腾讯云国内版）。
 - 果蝇连接组图来自 HHMI Janelia FlyEM Project 等机构的 MaleCNS v1.0
   （CC BY 4.0），选取与修改说明见
   [`docs/fly-connectome/ATTRIBUTION.md`](docs/fly-connectome/ATTRIBUTION.md)。
