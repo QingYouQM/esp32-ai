@@ -50,12 +50,79 @@ def variant_dir(vocab_size):
     return ROOT / "data" / "zh-chat" / f"vocab-{vocab_size}"
 
 
-def load_story_docs():
-    """The cleaned story corpus prepare_zh already built, one doc per story."""
+# v3: the CodeBuddy ACP teacher's output (research/zh/synth_acp.py). chat/qa
+# rows join the chat bin; story rows join the story bin as plain docs and as
+# ask pairs -- they are the 140~165-hanzi band the board story length wants.
+ACP_JSONL = DATA / "raw" / "synth_chat_acp.jsonl"
+ACP_PILOT_JSONL = DATA / "raw" / "synth_chat_acp_pilot.jsonl"
+
+
+def acp_rows():
+    for p in (ACP_JSONL, ACP_PILOT_JSONL):
+        if p.exists():
+            for line in open(p, encoding="utf-8"):
+                try:
+                    yield json.loads(line), p.name
+                except json.JSONDecodeError:
+                    continue
+
+
+def load_chat_pairs():
+    rows = []
+    if CHAT_JSONL.exists():
+        rows += [json.loads(l) for l in open(CHAT_JSONL, encoding="utf-8")]
+        print(f"chat pairs: {len(rows):,} from the v2 teacher")
+    n0 = len(rows)
+    for d, src in acp_rows():
+        if d.get("kind") in ("chat", "qa"):
+            rows.append({"q": d["q"], "a": d["a"]})
+    if len(rows) > n0:
+        print(f"chat pairs: +{len(rows) - n0:,} from the ACP teacher")
+    if not rows:
+        raise SystemExit(
+            "no chat pairs anywhere. Generate the teacher pairs first:\n"
+            "  python -m research.zh.synth_chat --stage write --batch-size 128\n"
+            "  python -m research.zh.synth_acp")
+    print(f"chat pairs: {len(rows):,} total")
+    return rows
+
+
+def load_acp_stories(args, rng):
+    """(topic, cleaned story) from the ACP teacher, same strictness as the
+    old corpus: the topic must really name the story."""
+    stats = Counter()
+    rows = []
+    for d, src in acp_rows():
+        if d.get("kind") != "story":
+            continue
+        topic, text = (d.get("q") or "").strip(), (d.get("a") or "").strip()
+        if len(topic) < 2 or len(text) < args.min_chars:
+            continue
+        if not related_strict(topic, text, 150):
+            continue
+        text = clean_doc(text, stats)
+        if text:
+            rows.append((topic, text))
+    rng.shuffle(rows)
+    print(f"acp stories: {len(rows):,} strict matches "
+          f"(plain doc + every other one as an ask pair)")
+    return rows
+
+
+def load_story_docs(args, rng):
+    """The cleaned story corpus prepare_zh already built, one doc per story.
+
+    --max-stories subsamples the 150~200-hanzi band: with the v3 chat corpus
+    being much larger, the old stories are the flexible side of the mixture.
+    """
     text = CORPUS.read_text(encoding="utf-8")
     docs = [d.strip() for d in text.split(EOT) if d.strip()]
     if not docs:
         raise SystemExit(f"{CORPUS} has no documents; run prepare_zh first")
+    if args.max_stories and len(docs) > args.max_stories:
+        rng.shuffle(docs)
+        docs = docs[: args.max_stories]
+        print(f"stories: subsampled to {args.max_stories:,} (--max-stories)")
     return docs
 
 
@@ -86,16 +153,6 @@ def load_ask_pairs(args, rng):
     return rows[: args.ask_pairs]
 
 
-def load_chat_pairs():
-    if not CHAT_JSONL.exists():
-        raise SystemExit(
-            f"{CHAT_JSONL} missing. Generate the teacher pairs first:\n"
-            f"  python -m research.zh.synth_chat --stage write --batch-size 128")
-    rows = [json.loads(l) for l in open(CHAT_JSONL, encoding="utf-8")]
-    print(f"chat pairs: {len(rows):,} from the teacher")
-    return rows
-
-
 def build_docs(args, rng):
     """One shuffled list of (text, prefix_chars) documents.
 
@@ -103,9 +160,16 @@ def build_docs(args, rng):
     plain story has prefix 0 (loss on everything).
     """
     docs = []
-    for text in load_story_docs():
+    for text in load_story_docs(args, rng):
         docs.append((text, 0))
     n_story = len(docs)
+
+    acp = load_acp_stories(args, rng)
+    for i, (topic, text) in enumerate(acp):
+        docs.append((text, 0))
+        if i % 2 == 0:             # half of them also as an ask pair
+            head = TEMPLATES[i % len(TEMPLATES)].format(topic=topic)
+            docs.append((f"问：{head}\n答：{text}", len(f"问：{head}\n答：")))
 
     asks = load_ask_pairs(args, rng)
     for i, (topic, text) in enumerate(asks):
@@ -119,7 +183,8 @@ def build_docs(args, rng):
             docs.append((text, len(f"问：{d['q']}\n答：")))
 
     rng.shuffle(docs)
-    print(f"docs: {len(docs):,} total ({n_story:,} story, {len(asks):,} ask, "
+    print(f"docs: {len(docs):,} total ({n_story:,} story, "
+          f"{len(acp):,} acp story, {len(asks):,} ask, "
           f"{len(chats):,}x{args.teacher_repeat} chat)")
     return docs
 
@@ -170,6 +235,9 @@ def main():
     ap.add_argument("--vocab", type=int, default=16384)
     ap.add_argument("--ask-pairs", type=int, default=5000)
     ap.add_argument("--teacher-repeat", type=int, default=3)
+    ap.add_argument("--max-stories", type=int, default=0,
+                    help="cap the old 150~200-hanzi story docs; the flexible "
+                         "side of the chat/story token mixture (0 = all)")
     ap.add_argument("--min-chars", type=int, default=80)
     ap.add_argument("--val-ratio", type=float, default=0.01)
     ap.add_argument("--seed", type=int, default=0)

@@ -27,6 +27,12 @@ CORPUS = os.path.join(ROOT, "data", "zh", "raw", "corpus.txt")
 # question words the stories never use); absent here, those glyphs are blank
 # on the panel.
 CHAT_JSONL = os.path.join(ROOT, "data", "zh", "raw", "synth_chat.jsonl")
+# v3 widened the set again: the ACP teacher (synth_acp.py) and the DeepSeek
+# direct run (synth_direct.py, appended into the same jsonl) added chat/qa
+# pairs plus stories that never pass through corpus.txt. Absent here, those
+# glyphs are blank on the panel.
+ACP_JSONL = os.path.join(ROOT, "data", "zh", "raw", "synth_chat_acp.jsonl")
+ACP_PILOT_JSONL = os.path.join(ROOT, "data", "zh", "raw", "synth_chat_acp_pilot.jsonl")
 OUT = os.path.join(ROOT, "firmware", "esp32_tinystories", "generated", "cjk_font.h")
 
 W = H = 16
@@ -70,6 +76,10 @@ def collect_chars():
     if os.path.exists(CHAT_JSONL):
         with open(CHAT_JSONL, encoding="utf-8") as f:
             scan(f)  # one JSON pair per line: keys are ASCII, values are CJK
+    for extra in (ACP_JSONL, ACP_PILOT_JSONL):
+        if os.path.exists(extra):
+            with open(extra, encoding="utf-8") as f:
+                scan(f)  # same one-JSON-per-line shape
     if skipped:
         print(f"skipped {skipped} astral-plane chars")
     return sorted(chars, key=ord)

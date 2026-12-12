@@ -81,13 +81,20 @@
 
 // Every entry point is a chat turn now: the story button, the serial S
 // command and the no-prompt fallback all prime this baked 问：…\n答： shell
-// (ids from generate_vocab.py --prompt, zh-chat2 tokenizer), so the model
+// (ids from generate_vocab.py --prompt, zh-chat3 tokenizer), so the model
 // answers with a story instead of continuing an opening. User text from the
 // chat box / Q command / HTTP API wraps at run time with the same shell.
-static const int PROMPT_IDS[] = {485, 319, 1472, 3132, 988, 264, 199, 564, 319};
+static const int PROMPT_IDS[] = {387, 294, 4145, 896, 782, 263, 199, 419, 294};
 // 问：给我讲个故事吧。\n答： -> the model writes a full story and closes it
 // with EOT; N_GENERATE is only a backstop for the rare run that never stops.
 static const int N_GENERATE = 230;
+
+// Chat runaway backstop. The 3M model holds the chat register for the first
+// sentence or two, then drifts into story text and never emits EOT (the
+// zh-chat2/chat3 defect this backs off). A chat run that reaches this cap without
+// EOT is cut at the last sentence end instead of running to N_GENERATE;
+// story runs (baked prompt / route STORY / S / P) keep the full budget.
+#define MAX_CHAT_TOKENS 60
 
 // Chat turns. The user's text is wrapped in the 问：…\n答： shell the model
 // was trained on, so the reply starts the moment prefill ends. The id cap
@@ -100,6 +107,7 @@ static const int N_GENERATE = 230;
                                  // it on their own
 static int g_prompt[SERIAL_PROMPT_MAX];
 static volatile int g_prompt_n = 0;       // 0 -> use PROMPT_IDS
+static volatile bool g_run_story = false; // this run asked for a story (full budget)
 static volatile bool g_framed = false;    // this run belongs to the API host
 static volatile bool g_mute_serial = false;  // prompt ids stay off the wire
 
@@ -308,6 +316,7 @@ static void handle_start() {
   // and let the model answer. Sampling (top-k 20, fresh hardware seed) is
   // what keeps repeated clicks from repeating the same story.
   g_prompt_n = 0;
+  g_run_story = true;
   web.send(200, "application/json", "{\"ok\":1}");
   start_generation(false);
 }
@@ -344,6 +353,7 @@ static void handle_chat() {
   }
   for (int i = 0; i < n; i++) g_prompt[i] = (int)ids[i];
   g_prompt_n = n;
+  g_run_story = false;  // chat box turn: the runaway cap applies
   web.send(200, "application/json", "{\"ok\":1}");
   start_generation(false);
 }
@@ -389,10 +399,12 @@ static void handle_serial_line(char *line) {
     if (g_running) { Serial.println("<<<BUSY"); return; }
     memcpy(g_prompt, ids, sizeof(int) * k);
     g_prompt_n = k;
+    g_run_story = true;  // host-primed runs are acceptance/API runs: full budget
     start_generation(true);
   } else if (line[0] == 'S' || line[0] == 's') {
     if (g_running) { Serial.println("<<<BUSY"); return; }
     g_prompt_n = 0;  // baked PROMPT_IDS: the wrapped story ask
+    g_run_story = true;
     start_generation(true);
   } else if (line[0] == '?') {
     Serial.println(g_running ? "<<<BUSY" : "<<<IDLE");
@@ -442,6 +454,7 @@ static void handle_serial_line(char *line) {
     if (n <= 0) { Serial.println("<<<ERR long"); return; }
     for (int i = 0; i < n; i++) g_prompt[i] = (int)ids[i];
     g_prompt_n = n;
+    g_run_story = false;  // serial chat turn: the runaway cap applies
     start_generation(true);
   } else {
     Serial.println("<<<ERR cmd");
@@ -563,7 +576,7 @@ static void handle_wifi_forget() {
 // with a story. Generation is synchronous here because the WebServer is a
 // single-threaded handler: one request owns the board for ~35 s, and anything
 // arriving meanwhile gets 503 instead of silently queueing.
-#define API_MODEL "esp32-zh-chat1"
+#define API_MODEL "esp32-zh-chat3"
 
 static const char *skip_ws(const char *p) {
   while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
@@ -1020,6 +1033,7 @@ static void handle_completions() {
   } else {
     snprintf(wrapped, sizeof(wrapped), "问：%s\n答：", prompt);
   }
+  g_run_story = (hit.intent == ROUTE_STORY);
 
   // A message longer than the prompt buffer is still a usable turn: keep its
   // first tokens instead of refusing the request.
@@ -1255,6 +1269,12 @@ static void generate_story() {
   int pos = 0, tok = 0;
   int64_t decode_us = 0;
   int decoded = 0;
+  // Chat runaway cap: MAX_CHAT_TOKENS for chat runs, N_GENERATE for stories.
+  // If the cap hits without EOT, the reply is cut back to the last sentence
+  // end so a drifted run ends on a full stop instead of mid-clause.
+  const int n_max = g_run_story ? N_GENERATE : MAX_CHAT_TOKENS;
+  int last_sent = 0;
+  bool stopped_eot = false;
 
   memset(seen, 0, sizeof(seen));  // fresh story, fresh penalty state
   g_rng = esp_random() | 1u;      // and a fresh seed: no run repeats the last one
@@ -1276,7 +1296,7 @@ static void generate_story() {
   llm_profile_reset(&s);
 
   int64_t t_start = esp_timer_get_time();
-  for (int step = 0; step < N_GENERATE && pos < DEV_SEQ; step++) {
+  for (int step = 0; step < n_max && pos < DEV_SEQ; step++) {
 #if REPETITION_PENALTY_PCT != 100
     // CTRL-style penalty over every token seen so far. Applied to a fresh
     // logits buffer each step, so penalties never accumulate. Must stay in
@@ -1296,10 +1316,18 @@ static void generate_story() {
     for (int v = 0; v < model.out_vocab; v++)
       if (s.logits[v] > bv) { bv = s.logits[v]; best = v; }
 #endif
-    if (best == EOT_ID) break;  // end-of-text token: the model closed the turn
+    if (best == EOT_ID) { stopped_eot = true; break; }  // the model closed the turn
     tok = best;
     seen_mark(tok);
     emit(tok);
+    // Track the last sentence end (。！？ in UTF-8) for the chat cap trim.
+    if (g_len >= 3) {
+      const unsigned char *t = (const unsigned char *)g_text + g_len - 3;
+      if ((t[0] == 0xE3 && t[1] == 0x80 && t[2] == 0x82) ||    // 。
+          (t[0] == 0xEF && t[1] == 0xBC && t[2] == 0x81) ||    // ！
+          (t[0] == 0xEF && t[1] == 0xBC && t[2] == 0x9F))      // ？
+        last_sent = g_len;
+    }
     blink((step & 1) ? 40 : 8);
 
     int64_t d0 = esp_timer_get_time();
@@ -1308,6 +1336,13 @@ static void generate_story() {
     decoded++;
     if ((step & 1) == 0) delay(0);  // yield to the web task every two tokens
   }
+  // Chat cap hit without EOT: cut the reply at the last sentence end so the
+  // truncated turn still reads finished. Stories keep every token.
+  if (!g_run_story && !stopped_eot && last_sent > 0 && last_sent < g_len) {
+    g_len = last_sent;
+    if (g_text) g_text[g_len] = 0;
+  }
+
   // Close the API frame as soon as the last token is on the wire; the stats
   // below belong to the human-facing serial log, not to the streamed story.
   if (framed) Serial.print("\n<<<END\n");

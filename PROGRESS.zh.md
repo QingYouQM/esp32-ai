@@ -384,6 +384,160 @@ checkpoint 记录 sha 36880468…可追溯）——教训：重打包前先导�
 - `board_openai.py` 空文本兜底改为同一个故事请求壳
 - 模型文件不变——语料里的故事文档保留（模型仍会讲故事，只是所有交互都从聊天壳进）
 
+## 闲聊质量复现与 A 阶段止血 + ACP 教师试产（2026-12-05）
+
+### 复现（PC fp32，板端参数 temp 0.7 / top-k 20 / 惩罚 1.30）
+
+zh-chat2 闲聊 4/4 seed 同一模式：第 1 句人设正确 → 第 2 句漂移 → 第 3 句起
+**100% 栽进不相关故事且不吐 EOT**，跑满上限；贪婪解码下多 prompt 汇聚到同一
+记忆故事（"小明喜欢画画…"）且短语复读。非板端量化回归——PC 就如此，v2 验收
+当天样本属高方差幸存。根因：对话 token 仅 5.3%，3M core 下故事是压倒性吸引子。
+
+### A：解码端止血（已落地，待随下次刷机编译）
+
+- 固件：`MAX_CHAT_TOKENS 60` + `g_run_story` 标志。闲聊触顶未吐 EOT 时按最后
+  句末（。！？UTF-8 字节匹配）截齐 `g_len`；故事路径（按钮/S/P/ROUTE_STORY）
+  预算不变。`/chat`、串口 `Q` 标记为闲聊
+- `serve_openai.py`：`CHAT_TOKEN_CAP 60` + `CHAT_OVERSHOOT 15` 句末 holdback——
+  超预算后只放行到最后句末，EOT 自然到达则 held-back 尾巴全量 flush；
+  非故事判定 = 提示词不含「故事」
+- 验证（cap 压到 6 强制绑定）：`reason=length` 时句末截齐成立；自然 EOT 时
+  尾巴完整放行；故事 148 token 不受影响
+- 本机无 esp32 core，固件侧待下次刷机周期编译验证
+
+### B 前置：CodeBuddy ACP 教师试产（hy4flash-free 免费档）
+
+`research/zh/synth_acp.py`（新）：N worker 各持一个 `codebuddy --acp --model
+hy4flash-free` 进程（stdio NDJSON JSON-RPC），**每条一对独立 session**（单轮
+契约），校验复用 `clean`/`LEAK`/`han_count`，JSONL 断点续跑与 synth_chat 同契约。
+故事目标带 140~165 字（新要求），程序按汉字数验收 125~180，不信模型自己数数。
+
+- 故事新池：旧池 106×104=11,024 组合已 100% 用完；`story_topics.py` 扩
+  20 角色 + 20 情境 → 4,600 个全新组合
+- 试产 500：**496 收 / 1 拒（len 124）/ 4 超时**，重试挽回 19 次
+- 长度：故事 han p50 **143**（128~164）100% 落带；闲聊 p50 54（32~76）100% 落带
+- 吞吐：10 worker **0.49 对/s**（延迟 p50 10.6s / p95 30.8s，约 13 次超时重连）
+- 成本：**x0.00 credits**（免费档确认，`currentModelId: hy4flash-free`）
+- 质量：故事单弧完整、无实体漂移、自然收尾；闲聊人设稳、共情与玩笑自然——
+  对比本地 Qwen3.5-2B 教师明显更强
+- 已知小疵：`topics.jsonl` 混有繁体主题（"傳統"），放量前宜过滤
+- 放量外推：0.49 对/s 下 30k 对 ≈ 17h；每次 prompt 批量 10 对（JSONL）可提
+  ~10 倍，加 worker 后全量有望 <2h
+- **孤儿进程教训**：`.cmd` shim 经 cmd.exe 启动，`Popen.kill()` 只杀壳不杀
+  node 子进程——试产留下 43 个 node 孤儿占 ~5GB（可用内存 3.0→7.6GB 实证）。
+  修复：直接以 `node.exe + bin/codebuddy` 脚本路径启动（kill 即真死），
+  `kill()` 另加 taskkill /T 兜底；spawn/kill 验证无残留
+
+## magpie 供应商与 v3 语料放量（2026-12-07）
+
+### 新供应商：magpie 本地代理
+
+OpenCode 配置新增 provider `magpie`（OpenAI 兼容，`127.0.0.1:3425/v1`），挂两模型：
+`42x-shop/glm-5.3-flash`（agent 主力）与 `autodl-art/DeepSeek-V4.1-Flash-1017`。
+后者价格 = DeepSeek 官方空闲时段价全天候（输入 $0.15/M、输出 $0.6/M、缓存读 $0.003/M）。
+
+- **思考模式默认开**：`reasoning_effort: low` 只是减量不是关闭（档位只有 low/high/max）；
+  必须用 `reasoning:{enabled:false}` 或 `thinking:{type:"disabled"}`（均验证 reasoning_tokens=0）
+- GLM 路线直连 urllib 被 Cloudflare 拦（换 UA 头可过）；GLM 的思考**关不掉**（三种参数全无效）
+- 实测工具脚本在 `%TEMP%/opencode/`，未入库
+
+### QA+闲聊放量：DeepSeek 直连一次跑完（`research/zh/synth_direct.py`，新）
+
+弃 CodeBuddy ACP 传输（12 个 node 进程、stdio JSON-RPC 超时折腾），改纯 HTTP + 16 线程：
+
+- **23,317/23,333 收（99.9%）**，100% 落带，37.2 对/s，**$0.75**；缓存命中 49%
+- 主题过滤落地：GB2312 剔除 topics.jsonl **3,453 个繁体主题**（台灣/中國/大學…）→
+  `topics_simplified.jsonl` 8,547 纯简体，3×8,547=25,641 ≥ 24,000 无缺口；
+  重采样使 QA 与已完成 9.7k 几乎不相交 → 实际新增 ~22k（对话语料 ≈3 倍原计划，
+  正对准 v3「对话占比过低」的根因）
+- 自愈机制：批被拦→降级单条；单条被拦→`sensitive_blocked.jsonl` 永不再试
+  （QA 仅 16 条：天子/反对党/波茨坦/引力/药品…政治宗教词表夹杂纯误伤）
+
+### AutoDL Art 过滤器战役（故事路径，逐变量隔离实测）
+
+| 触发条件 | 实测 | 结论 |
+|---|---|---|
+| 主题裸文本被拦 vs 完整提示词 | 32/32 一致 | 预筛可行（max_tokens=1 探针，全量 ~$0.10） |
+| 词表误伤面 | 裸测 54%（小乌龟/护士/高铁/跳双飞拦，小熊猫/挖红薯放行；「小故事」拦而「小故事机」过） | 分词级匹配，措辞改写救不了批 |
+| 变体梯子 | 去小前缀+跳双飞→跳绳 救回 62.5% | jsonl 存原始 q，只改提示词，续跑契约不破 |
+| **多主题批量 listing** | 455/455 全灭 vs 单条 7/7 全过 | **故事强制 `--batch-story 1` 单条** |
+| **任何 `（…）` 补语** | 原版+3 种温和改写 4/4 全灭 | 重试=纯重发，不带后缀 |
+
+三层机制（`synth_direct.py`）：预筛缓存（`sensitive_screen.jsonl`）→ 变体 →
+兜底转储（`sensitive_deferred.jsonl` 交 ACP）。一次 0 收的教训：批+补语两个雷
+同时覆盖生成路径全部请求形态；定位靠隔离实验而非猜。
+
+### 故事放量结果（DeepSeek 单条）
+
+- 预筛 3,292：通过 2,729（**变体救回 1,175**），兜底 563（17%）
+- **2,650/2,729 收（97.1%）**，100% 落带（p50 157 字），3.4 条/s，$0.54
+- 已知低效：singleton 误走 JSONL 解析被判 missing → 每条多打一次相同请求
+  （2650/2650 经 retry 救回）；已修为直接验证
+- 79 条 len 181-192 超带未过 → 与 563 一起交 ACP 兜底（其 todo 自动认领一切未完成项）
+- 累计花费 ≈ **$1.4**（QA $0.75 + 故事 $0.54 + 预筛 $0.10）；吞吐 76 倍于 ACP
+- 状态：故事线程完成，**ACP 兜底（642 条）在跑**；跑完即 `make_chat` 打包 → zh-chat3
+
+## zh-chat3：训练、验收、导出定版（2026-12-08）
+
+### 语料收口（12-07 深夜）
+
+- ACP 兜底 642 条 **23:57 跑完**：617 收 / 1 拒（clean/leak）/ 25 败（story:retry-exhausted，
+  损失 ~4%，未挽回）；2h8m，0.08 对/s；故事字数 100% 落带（p50 150 字）
+- `make_chat` v3 打包（12-08 00:02）：**train 10,175,082 token**（zh-chat2 的 882 万 +15%），
+  val 103,651 token；旧词表先删后训（教训落实），旧产物另存 `vocab-16384-chat2/`
+  （tokenizer sha 8336dfb3… 与 checkpoint 记录核验一致）
+
+### 训练 + 采样验收
+
+- `zh-chat3`：5000 步 / 525s（9.5 步/s，cu121 环境），**val 3.5283 / ppl 34.06**，
+  cosine 终点即最优无过拟合（新 val 集新 tokenizer，与 chat2 的 3.3897 不可直接比）
+- 采样验收（板端参数 temp 0.7 / top-k 20 / 惩罚 1.30，serve_openai 实测 100~154 tok/s）：
+  **12-05 复现的"闲聊第 3 句起 100% 漂移进故事"已消失**——5/5 全部自然吐 EOT
+  （无一触发 60 token 截断），闲聊 19~42 tok 且在题内；身份人设 ✅；
+  probe 诚实性仍 ❌（已知边界）；故事请求 138 tok 成篇（3M 天花板老疵仍在：
+  水里飞白鸽、"触须"）
+
+### 导出 + gate（artifacts/zh-chat，全绿）
+
+- `model.bin` 11.87MB / 85 张量；verify max|diff|=1e-5、top-1 一致 → PASS；
+  staging 0 failures / 57 钩子 → PASS；ppl fp32 3.9771 / int8 3.9778
+  （int8 代价 +0.0007 nats，与 chat2 持平；C 侧 ppl 与训练 val 差异系评测协议不同）
+
+### 固件头文件与代码回填
+
+- `generated/vocab.h` 120KB；故事请求壳 9 id（zh-chat3 tokenizer）：
+  **PROMPT_IDS = {387, 294, 4145, 896, 782, 263, 199, 419, 294}** 已回填；
+  「一天，」= {582, 258}
+- `generated/bpe_encode.h`：16,127 merges；parity **10/10 全绿**
+  （显式传 `--tokenizer artifacts/zh-chat`）
+- `generated/cjk_font.h`：**5,229 字形 / 163KB**（+390 字）。`gen_cjk_font.py` 补读
+  `synth_chat_acp.jsonl` + pilot（v3 增量语料：DeepSeek 直连产出也合并在此文件），
+  否则新词缺字
+- EOT 排查插曲：`token_to_id` 查 `<|EOT|>` 为 None 是查错字符串——实际 EOT 常量是
+  **13 字符 `<|endoftext|>`**（id 0；本文件与聊天渲染都曾把它当 HTML 标签吞掉，
+  排障时以码点十六进制判定），id 仍 = 0，`EOT_ID 0` 不变
+- `API_MODEL` → `esp32-zh-chat3`；PC 默认对齐：`serve_openai` --run/--name 指向 chat3
+  （默认 run 配新导出 tokenizer 会指纹失配起不来），`board_openai` tokenizer 默认
+  改 `artifacts/zh-chat`（原指旧 story4 的 `artifacts/zh`，parity 教训同款）、
+  model 名 ×3、prompt_max 32→64（补 12-04 未落地的意图）
+
+### CUDA 环境事故与修复（重要，下次训练前必读）
+
+- **torch 2.14.1+cu126 × 驱动 531.97（CUDA 12.1）不兼容**：torch 初始化即死，
+  报错漂移（devicesUnavailable / symbolNotFound / INVALID_PTX）；裸驱动 API
+  （nvcuda.dll）与 cudart ctypes 全正常，唯独 torch 死。12-04 zh-chat2 能跑属幸存，
+  12-08 深夜 KB5135080 累积更新后必死；**重启无法修复**（持久性）
+- 排障路径：nvidia-smi/PnP/事件日志 → 驱动版本一致性 → 会话/HVCI/VBS/DLL 遮蔽
+  逐一排除 → ctypes 逐层探测（驱动 API ✅ / cudart ✅ / torch ✗）→ torch DLL 逐个
+  加载不污染 → 锁定 torch cu126 栈 → cu121 交叉验证即通
+- **修复**：临时 venv `torch 2.5.1+cu121`（精确匹配驱动 CUDA 12.1）+ `PYTHONPATH`
+  直调，训练/导出/gate 全走它（下载走 127.0.0.1:7897 代理；uv 对 pytorch.org 大文件
+  会卡死，curl 直拉 wheel 14~25MB/s 正常）
+- **待办**：项目 pyproject 仍钉 cu126 index——下次 `uv sync` 会装回 cu126 复发。
+  二选一：改钉 cu121（torch>=2.13 约束同步放宽），或升 NVIDIA 驱动到 2026 版
+- 本机工具链现状：`D:\CodingTrash\tools\` 下 w64devkit（gcc 16.2.0）与 arduino-cli
+  均在；esp32 core 未装，编译刷机按 `docs/zh-deploy.md` 或 arduino-cli 重做
+
 
 
 

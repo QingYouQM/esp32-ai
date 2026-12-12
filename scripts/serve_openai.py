@@ -47,6 +47,14 @@ from model import Config, TinyLM
 
 STOP_HTML = "<|endoftext|>"
 
+# Chat runaway backstop, mirroring MAX_CHAT_TOKENS in the firmware: the 3M
+# model holds the chat register for a sentence or two, then drifts into story
+# text and never emits EOT. Non-story requests get a hard token cap plus a
+# small overshoot, and the visible reply is cut at the last sentence end so a
+# drifted run still reads finished.
+CHAT_TOKEN_CAP = 60
+CHAT_OVERSHOOT = 15
+
 # Served at "/" so a phone or tablet on the same WiFi needs nothing but a
 # browser. It talks to the same /v1/chat/completions endpoint the SDKs use.
 PAGE = r'''<!doctype html><html lang="zh"><meta charset="utf-8">
@@ -259,18 +267,27 @@ class State:
         return self.tok.encode((text or "").strip()).ids
 
     def run(self, text, max_tokens, temperature, top_k, top_p,
-            repetition_penalty, stops, on_delta):
+            repetition_penalty, stops, on_delta, chat_cap=False):
         """Blocking generation; calls on_delta(text) for every new fragment.
 
         Returns (completion_tokens, finish_reason). The model is single-instance,
         so callers serialize on self.lock.
+
+        chat_cap: non-story turn. The token budget is clamped to
+        CHAT_TOKEN_CAP with CHAT_OVERSHOOT extra tokens; everything past the
+        last sentence end is held back and only flushed if the model closes
+        the turn itself, so a drifted run ends on a full stop (mirrors
+        MAX_CHAT_TOKENS on the board).
         """
         ids = self.prompt_ids(text)
         if not ids:
             return 0, "stop"
         budget = max(1, min(max_tokens, self.max_new_cap, self.cfg.seq_len - len(ids)))
+        if chat_cap:
+            budget = min(budget, CHAT_TOKEN_CAP)
+        gen_budget = budget + (CHAT_OVERSHOOT if chat_cap else 0)
 
-        def stream():
+        def stream(tok_budget):
             # A token can end in the middle of a UTF-8 sequence (the device has
             # the same problem and carries the tail across calls). Decoding a
             # partial sequence yields U+FFFD, so hold a trailing replacement
@@ -283,7 +300,7 @@ class State:
             # concatenation, so the full sequence always starts with exactly
             # the prompt's text.
             sent = self.tok.decode(list(ids))
-            for t in iter_tokens(self.model, ids, budget, temperature, top_k, top_p,
+            for t in iter_tokens(self.model, ids, tok_budget, temperature, top_k, top_p,
                                  repetition_penalty, self.stop_token):
                 ids.append(t)
                 full = self.tok.decode(ids)
@@ -301,21 +318,33 @@ class State:
 
         prompt_len = len(ids)
         emitted = ""
+        sent = 0            # how much of `emitted` the client has already seen
         cut_hit = False
         with self.lock:
-            for delta in stream():
+            for delta in stream(gen_budget):
                 piece, cut = trim_for_stops(emitted + delta, stops)
-                fresh = piece[len(emitted):] if len(piece) > len(emitted) else ""
                 emitted = piece
-                if fresh:
-                    on_delta(fresh)
+                allow = len(emitted)
+                if chat_cap and len(ids) - prompt_len > budget:
+                    # Overshoot region: hold back everything past the last
+                    # sentence end; it is only flushed if the turn closes.
+                    p = max(emitted.rfind(c) for c in "。！？…")
+                    if p >= 0:
+                        allow = p + 1
+                if allow > sent:
+                    on_delta(emitted[sent:allow])
+                    sent = allow
                 if cut:
                     cut_hit = True
                     break
+        generated = len(ids) - prompt_len
+        ended_natural = generated < gen_budget and not cut_hit
+        if chat_cap and ended_natural and sent < len(emitted):
+            on_delta(emitted[sent:])     # EOT arrived: the held-back tail is good
+            sent = len(emitted)
         # Count tokens, not streamed fragments: a token can add no characters
         # of its own when it completes a multi-byte character.
-        generated = len(ids) - prompt_len
-        reason = "length" if (not cut_hit and generated >= budget) else "stop"
+        reason = "length" if (not cut_hit and not ended_natural) else "stop"
         return generated, reason
 
 
@@ -446,6 +475,10 @@ class Handler(BaseHTTPRequestHandler):
         penalty = float(payload.get("repetition_penalty", 1.3))
         stops = make_stop_matcher(payload.get("stop"))
         stream = bool(payload.get("stream"))
+        # Story requests keep the caller's budget; every other turn gets the
+        # chat runaway cap. "故事" in the message is the same signal the
+        # on-board router keys on.
+        chat_cap = "故事" not in text
 
         cid = "chatcmpl-" + uuid.uuid4().hex[:24]
         created = int(time.time())
@@ -461,7 +494,7 @@ class Handler(BaseHTTPRequestHandler):
                 "index": 0, "delta": {"content": s}, "finish_reason": None}]))
             try:
                 n, reason = st.run(text, max_tokens, temperature, top_k, top_p,
-                                   penalty, stops, on_delta)
+                                   penalty, stops, on_delta, chat_cap=chat_cap)
             except (BrokenPipeError, ConnectionResetError):
                 self.log_message("client went away mid-stream")
                 return
@@ -475,7 +508,7 @@ class Handler(BaseHTTPRequestHandler):
 
         chunks = []
         n, reason = st.run(text, max_tokens, temperature, top_k, top_p,
-                           penalty, stops, chunks.append)
+                           penalty, stops, chunks.append, chat_cap=chat_cap)
         out = "".join(chunks)
         prompt_tokens = len(st.prompt_ids(text))
         choice = {"index": 0, "message": {"role": "assistant", "content": out},
@@ -511,13 +544,13 @@ def lan_addresses():
 
 def serve():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--run", default=str(ROOT / "runs/ple-zh-chat2-s0.pt"))
+    ap.add_argument("--run", default=str(ROOT / "runs/ple-zh-chat3-s0.pt"))
     ap.add_argument("--tokenizer", default=str(ROOT / "artifacts/zh-chat/tokenizer.json"))
     ap.add_argument("--host", default="0.0.0.0",
                     help="0.0.0.0 = reachable from other devices; 127.0.0.1 = this PC only")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
-    ap.add_argument("--name", default="esp32-zh-chat1", help="model id reported to clients")
+    ap.add_argument("--name", default="esp32-zh-chat3", help="model id reported to clients")
     ap.add_argument("--max-tokens", type=int, default=400,
                     help="upper bound for a single request (device uses 230)")
     ap.add_argument("--skip-tokenizer-check", action="store_true")

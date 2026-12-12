@@ -10,7 +10,7 @@ queue on a lock instead of failing.
 
     from openai import OpenAI
     c = OpenAI(base_url="http://127.0.0.1:8001/v1", api_key="x")
-    r = c.chat.completions.create(model="esp32-zh-chat1",
+    r = c.chat.completions.create(model="esp32-zh-chat3",
                                   messages=[{"role": "user", "content": "一天，"}])
 
 The board side is the serial control channel added to esp32_tinystories.ino:
@@ -87,7 +87,7 @@ $('go').onclick=async()=>{
   try{
     const r=await fetch('/v1/chat/completions',{
       method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({model:'esp32-zh-chat1',stream:true,
+      body:JSON.stringify({model:'esp32-zh-chat3',stream:true,
         messages:[{role:'user',content:$('p').value}]})
     });
     if(!r.ok)throw new Error(await r.text());
@@ -182,7 +182,7 @@ def find_board_port():
 class BoardState:
     """One board, one story at a time; everything else queues behind the lock."""
 
-    model_name = "esp32-zh-chat1"
+    model_name = "esp32-zh-chat3"
     default_prompt = "问：给我讲个故事吧。\n答："
 
     def __init__(self, port, tokenizer_path, prompt_max=32):
@@ -453,10 +453,10 @@ def serve():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", default=None,
                     help="serial port; autodetected by Espressif VID 0x303A")
-    ap.add_argument("--tokenizer", default=str(ROOT / "artifacts/zh/tokenizer.json"))
+    ap.add_argument("--tokenizer", default=str(ROOT / "artifacts/zh-chat/tokenizer.json"))
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--http-port", type=int, default=8001)
-    ap.add_argument("--prompt-max", type=int, default=32,
+    ap.add_argument("--prompt-max", type=int, default=64,
                     help="prompt token cap; the firmware buffer is 32")
     args = ap.parse_args()
 
